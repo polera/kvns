@@ -89,7 +89,6 @@ async fn read_resp_line<'a, R: AsyncBufRead + Unpin>(
     Ok(Some(buf.as_slice()))
 }
 
-
 /// Parse one RESP command into `out`, reusing existing `Vec<u8>` slot capacity.
 ///
 /// Returns `true` if a command was parsed, `false` on clean EOF.
@@ -617,7 +616,7 @@ pub(crate) fn parse_resp_sync(
             }
             sync_read_bulks(buf, after_line, count, limits.max_bulk_len, out)
         }
-        0 => Ok(Some(after_line)), // empty line → empty out
+        0 => Ok(Some(after_line)),    // empty line → empty out
         b'_' => Ok(Some(after_line)), // RESP3 null → empty out
         b'#' => {
             reuse_slot(out, 0, if line == b"#t" { b"1" } else { b"0" });
@@ -647,7 +646,9 @@ pub(crate) fn parse_resp_sync(
             if count > limits.max_array_len / 2 {
                 return Err(invalid_data("too many bulk strings"));
             }
-            let count = count.checked_mul(2).ok_or_else(|| invalid_data("bad count"))?;
+            let count = count
+                .checked_mul(2)
+                .ok_or_else(|| invalid_data("bad count"))?;
             sync_read_bulks(buf, after_line, count, limits.max_bulk_len, out)
         }
         _ => {
@@ -1019,27 +1020,24 @@ mod tests {
     #[test]
     fn test_wrong_args() {
         let out = wrong_args(b"SET");
-        assert_eq!(
-            &*out,
-            b"-ERR wrong number of arguments for SET\r\n"
-        );
+        assert_eq!(&*out, b"-ERR wrong number of arguments for SET\r\n");
     }
 
     // ── RESP3 type tests ────────────────────────────────────────────────────
 
     #[test]
     fn test_resp_big_number() {
-        assert_eq!(&*resp_big_number("12345678901234567890"), b"(12345678901234567890\r\n");
+        assert_eq!(
+            &*resp_big_number("12345678901234567890"),
+            b"(12345678901234567890\r\n"
+        );
     }
 
     #[test]
     fn test_resp_blob_error() {
         let out = resp_blob_error("CUSTOM", "something failed");
         // payload = "CUSTOM something failed" (len 23)
-        assert_eq!(
-            &*out,
-            b"!23\r\nCUSTOM something failed\r\n"
-        );
+        assert_eq!(&*out, b"!23\r\nCUSTOM something failed\r\n");
     }
 
     #[test]
@@ -1280,8 +1278,8 @@ mod tests {
             ..RespLimits::default()
         };
         let mut out = Vec::new();
-        let err = parse_resp_sync(data, limits, &mut out)
-            .expect_err("should reject oversized array");
+        let err =
+            parse_resp_sync(data, limits, &mut out).expect_err("should reject oversized array");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 

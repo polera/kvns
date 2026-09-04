@@ -49,12 +49,30 @@ fn install_metrics(config: &config::Config) {
         .expect("failed to install Prometheus exporter");
 
     metrics::describe_gauge!("kvns_keys_total", "Number of keys in the store");
-    metrics::describe_gauge!("kvns_memory_used_bytes", "Memory currently used by the store in bytes, per namespace");
-    metrics::describe_gauge!("kvns_memory_used_bytes_total", "Total memory currently used by the store in bytes across all namespaces");
-    metrics::describe_gauge!("kvns_memory_limit_bytes", "Configured memory limit in bytes");
-    metrics::describe_histogram!("kvns_command_duration_seconds", "Command processing latency in seconds");
-    metrics::describe_counter!("kvns_evictions_total", "Number of keys evicted from the store");
-    metrics::describe_counter!("kvns_ear_evictions_total", "Number of keys deleted by the ExpireAfterRead sweep");
+    metrics::describe_gauge!(
+        "kvns_memory_used_bytes",
+        "Memory currently used by the store in bytes, per namespace"
+    );
+    metrics::describe_gauge!(
+        "kvns_memory_used_bytes_total",
+        "Total memory currently used by the store in bytes across all namespaces"
+    );
+    metrics::describe_gauge!(
+        "kvns_memory_limit_bytes",
+        "Configured memory limit in bytes"
+    );
+    metrics::describe_histogram!(
+        "kvns_command_duration_seconds",
+        "Command processing latency in seconds"
+    );
+    metrics::describe_counter!(
+        "kvns_evictions_total",
+        "Number of keys evicted from the store"
+    );
+    metrics::describe_counter!(
+        "kvns_ear_evictions_total",
+        "Number of keys deleted by the ExpireAfterRead sweep"
+    );
 }
 
 /// Build the backend (sharded or classic) and optionally return the classic store
@@ -64,9 +82,15 @@ fn build_backend(config: &config::Config) -> (server::Backend, Option<store::Sto
         if config.persist_path.is_some() {
             warn!("KVNS_PERSIST_PATH is ignored in sharded mode");
         }
-        info!(shard_count = config.shard_count, "experimental sharded mode enabled");
+        info!(
+            shard_count = config.shard_count,
+            "experimental sharded mode enabled"
+        );
         (
-            server::Backend::Sharded(sharded::ShardedDb::new(config.memory_limit, config.shard_count)),
+            server::Backend::Sharded(sharded::ShardedDb::new(
+                config.memory_limit,
+                config.shard_count,
+            )),
             None,
         )
     } else {
@@ -101,7 +125,10 @@ fn build_backend(config: &config::Config) -> (server::Backend, Option<store::Sto
             ));
         }
         if config.eviction_policy == config::EvictionPolicy::ExpireAfterRead
-            || config.namespace_eviction_policies.values().any(|p| *p == config::EvictionPolicy::ExpireAfterRead)
+            || config
+                .namespace_eviction_policies
+                .values()
+                .any(|p| *p == config::EvictionPolicy::ExpireAfterRead)
         {
             tokio::spawn(commands::run_ear_sweep(Arc::clone(&store)));
         }
@@ -124,9 +151,13 @@ async fn shutdown_flush(persist_path: Option<&String>, classic_store: Option<&st
         info!(path = %path, "flushing store to disk on shutdown");
         let snapshot = store.snapshot_entries();
         let shutdown_path = PathBuf::from(path);
-        match tokio::task::spawn_blocking(move || persist::save_entries(&snapshot, &shutdown_path)).await {
+        match tokio::task::spawn_blocking(move || persist::save_entries(&snapshot, &shutdown_path))
+            .await
+        {
             Ok(Ok(())) => info!(path = %path, "store flushed to disk"),
-            Ok(Err(e)) => error!(error = %e, path = %path, "failed to flush store to disk on shutdown"),
+            Ok(Err(e)) => {
+                error!(error = %e, path = %path, "failed to flush store to disk on shutdown")
+            }
             Err(e) => error!(error = %e, path = %path, "shutdown flush task join error"),
         }
     }
@@ -155,7 +186,14 @@ fn main() {
     // Everything else is set up inside tokio_uring::start on the first thread,
     // then cloned into subsequent threads.  We use a channel to hand the
     // constructed shared state to the worker threads.
-    let (tx, rx) = std::sync::mpsc::sync_channel::<(server::Backend, pubsub::PubSubHub, Arc<Semaphore>, server::ServerLimits, Option<store::Store>, Option<String>)>(0);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(
+        server::Backend,
+        pubsub::PubSubHub,
+        Arc<Semaphore>,
+        server::ServerLimits,
+        Option<store::Store>,
+        Option<String>,
+    )>(0);
 
     // Thread 0: build shared state, then run the accept loop.
     let addr0 = addr.clone();
@@ -174,7 +212,14 @@ fn main() {
 
             // Distribute shared state to worker threads (num_workers - 1 times).
             for _ in 1..num_workers {
-                let _ = tx_clone.send((backend.clone(), hub.clone(), Arc::clone(&client_limiter), limits, classic_store.as_ref().map(Arc::clone), persist_path.clone()));
+                let _ = tx_clone.send((
+                    backend.clone(),
+                    hub.clone(),
+                    Arc::clone(&client_limiter),
+                    limits,
+                    classic_store.as_ref().map(Arc::clone),
+                    persist_path.clone(),
+                ));
             }
             drop(tx_clone);
 
@@ -182,7 +227,9 @@ fn main() {
             let listener = uring_server::make_listener(&addr0).expect("failed to bind");
 
             #[cfg(unix)]
-            let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("failed to install SIGTERM handler");
+            let mut sigterm =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    .expect("failed to install SIGTERM handler");
 
             loop {
                 #[cfg(unix)]
@@ -258,7 +305,9 @@ fn main() {
     }).collect();
 
     t0.join().ok();
-    for h in worker_handles { h.join().ok(); }
+    for h in worker_handles {
+        h.join().ok();
+    }
 }
 
 // ── Non-Linux entry point: existing tokio + epoll path ───────────────────────

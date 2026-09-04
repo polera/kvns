@@ -11,7 +11,11 @@ pub(crate) enum PubSubMessage {
     /// Regular channel message: ["message", channel, data]
     Message { channel: String, data: Arc<[u8]> },
     /// Pattern-matched message: ["pmessage", pattern, channel, data]
-    PMessage { pattern: String, channel: String, data: Arc<[u8]> },
+    PMessage {
+        pattern: String,
+        channel: String,
+        data: Arc<[u8]>,
+    },
 }
 
 // ── Hub ───────────────────────────────────────────────────────────────────────
@@ -113,7 +117,9 @@ impl PubSubHubInner {
         if let Some(subs) = self.channels.get(channel) {
             for tx in subs.values() {
                 let payload = Arc::clone(shared_data.get_or_insert_with(|| Arc::from(data)));
-                let chan = channel_owned.get_or_insert_with(|| channel.to_owned()).clone();
+                let chan = channel_owned
+                    .get_or_insert_with(|| channel.to_owned())
+                    .clone();
                 if tx
                     .send(PubSubMessage::Message {
                         channel: chan,
@@ -132,7 +138,9 @@ impl PubSubHubInner {
             if crate::commands::glob_match(pattern.as_bytes(), channel_bytes) {
                 for tx in subs.values() {
                     let payload = Arc::clone(shared_data.get_or_insert_with(|| Arc::from(data)));
-                    let chan = channel_owned.get_or_insert_with(|| channel.to_owned()).clone();
+                    let chan = channel_owned
+                        .get_or_insert_with(|| channel.to_owned())
+                        .clone();
                     if tx
                         .send(PubSubMessage::PMessage {
                             pattern: pattern.clone(),

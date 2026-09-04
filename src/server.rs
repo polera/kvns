@@ -3,6 +3,14 @@ use crate::sharded::ShardedStore;
 use crate::store::Store;
 
 #[cfg(not(target_os = "linux"))]
+use crate::commands::{ConnState, dispatch as dispatch_classic, encode_pubsub_message};
+#[cfg(not(target_os = "linux"))]
+use crate::pubsub::{PubSubHub, PubSubMessage};
+#[cfg(not(target_os = "linux"))]
+use crate::resp::parse_resp_with_limits;
+#[cfg(not(target_os = "linux"))]
+use crate::sharded::dispatch as dispatch_sharded_sync;
+#[cfg(not(target_os = "linux"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(not(target_os = "linux"))]
 use tokio::io::{AsyncWriteExt, BufReader, BufWriter};
@@ -14,14 +22,6 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::mpsc;
 #[cfg(not(target_os = "linux"))]
 use tracing::debug;
-#[cfg(not(target_os = "linux"))]
-use crate::commands::{ConnState, dispatch as dispatch_classic, encode_pubsub_message};
-#[cfg(not(target_os = "linux"))]
-use crate::pubsub::{PubSubHub, PubSubMessage};
-#[cfg(not(target_os = "linux"))]
-use crate::resp::parse_resp_with_limits;
-#[cfg(not(target_os = "linux"))]
-use crate::sharded::dispatch as dispatch_sharded_sync;
 
 #[derive(Clone)]
 pub(crate) enum Backend {
@@ -138,8 +138,17 @@ pub(crate) async fn handle_connection(
                 Ok(false) => break,
                 Ok(true) if args.is_empty() => continue,
                 Ok(true) => {
-                    if dispatch_and_write(&mut args, &backend, &mut conn, &hub,
-                                          &mut pubsub_rx, &reader, &mut writer).await {
+                    if dispatch_and_write(
+                        &mut args,
+                        &backend,
+                        &mut conn,
+                        &hub,
+                        &mut pubsub_rx,
+                        &reader,
+                        &mut writer,
+                    )
+                    .await
+                    {
                         break;
                     }
                 }

@@ -13,7 +13,6 @@
 ///   cargo bench --bench hotpath -- --save-baseline before
 ///   # make changes
 ///   cargo bench --bench hotpath -- --baseline before
-
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
 use std::io::Cursor;
 use tokio::runtime::Runtime;
@@ -116,8 +115,12 @@ async fn kvns_bench_parse_resp<R: tokio::io::AsyncBufRead + Unpin>(
         return Ok(None);
     }
     // strip \r\n
-    while line.last() == Some(&b'\n') { line.pop(); }
-    while line.last() == Some(&b'\r') { line.pop(); }
+    while line.last() == Some(&b'\n') {
+        line.pop();
+    }
+    while line.last() == Some(&b'\r') {
+        line.pop();
+    }
 
     if line.is_empty() {
         return Ok(Some(vec![]));
@@ -130,8 +133,12 @@ async fn kvns_bench_parse_resp<R: tokio::io::AsyncBufRead + Unpin>(
             for _ in 0..count {
                 let mut hdr = Vec::new();
                 reader.read_until(b'\n', &mut hdr).await?;
-                while hdr.last() == Some(&b'\n') { hdr.pop(); }
-                while hdr.last() == Some(&b'\r') { hdr.pop(); }
+                while hdr.last() == Some(&b'\n') {
+                    hdr.pop();
+                }
+                while hdr.last() == Some(&b'\r') {
+                    hdr.pop();
+                }
                 let len: usize = std::str::from_utf8(&hdr[1..]).unwrap().parse().unwrap();
                 let mut buf = vec![0u8; len];
                 reader.read_exact(&mut buf).await?;
@@ -143,7 +150,8 @@ async fn kvns_bench_parse_resp<R: tokio::io::AsyncBufRead + Unpin>(
         }
         _ => {
             // inline
-            let parts: Vec<Vec<u8>> = line.split(|&b| b == b' ')
+            let parts: Vec<Vec<u8>> = line
+                .split(|&b| b == b' ')
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_vec())
                 .collect();
@@ -172,10 +180,16 @@ async fn kvns_bench_parse_resp_reuse<R: tokio::io::AsyncBufRead + Unpin>(
         out.clear();
         return Ok(false);
     }
-    while line.last() == Some(&b'\n') { line.pop(); }
-    while line.last() == Some(&b'\r') { line.pop(); }
+    while line.last() == Some(&b'\n') {
+        line.pop();
+    }
+    while line.last() == Some(&b'\r') {
+        line.pop();
+    }
     out.clear();
-    if line.is_empty() { return Ok(true); }
+    if line.is_empty() {
+        return Ok(true);
+    }
 
     match line[0] {
         b'*' => {
@@ -184,8 +198,12 @@ async fn kvns_bench_parse_resp_reuse<R: tokio::io::AsyncBufRead + Unpin>(
             for i in 0..count {
                 hdr.clear();
                 reader.read_until(b'\n', &mut hdr).await?;
-                while hdr.last() == Some(&b'\n') { hdr.pop(); }
-                while hdr.last() == Some(&b'\r') { hdr.pop(); }
+                while hdr.last() == Some(&b'\n') {
+                    hdr.pop();
+                }
+                while hdr.last() == Some(&b'\r') {
+                    hdr.pop();
+                }
                 let len: usize = std::str::from_utf8(&hdr[1..]).unwrap().parse().unwrap();
                 if i < out.len() {
                     out[i].resize(len, 0);
@@ -203,9 +221,13 @@ async fn kvns_bench_parse_resp_reuse<R: tokio::io::AsyncBufRead + Unpin>(
             let mut idx = 0usize;
             let mut i = 0usize;
             while i < line.len() {
-                while i < line.len() && line[i] == b' ' { i += 1; }
+                while i < line.len() && line[i] == b' ' {
+                    i += 1;
+                }
                 let start = i;
-                while i < line.len() && line[i] != b' ' { i += 1; }
+                while i < line.len() && line[i] != b' ' {
+                    i += 1;
+                }
                 if start < i {
                     if idx < out.len() {
                         out[idx].clear();
@@ -262,12 +284,20 @@ fn bench_resp_parse(c: &mut Criterion) {
 use std::borrow::Cow;
 
 // Old pattern: always allocates.
-fn resp_ok_old() -> Vec<u8> { b"+OK\r\n".to_vec() }
-fn resp_null_old() -> Vec<u8> { b"$-1\r\n".to_vec() }
+fn resp_ok_old() -> Vec<u8> {
+    b"+OK\r\n".to_vec()
+}
+fn resp_null_old() -> Vec<u8> {
+    b"$-1\r\n".to_vec()
+}
 
 // New pattern: Borrowed for constants — zero allocation.
-fn resp_ok_new() -> Cow<'static, [u8]> { Cow::Borrowed(b"+OK\r\n") }
-fn resp_null_new() -> Cow<'static, [u8]> { Cow::Borrowed(b"$-1\r\n") }
+fn resp_ok_new() -> Cow<'static, [u8]> {
+    Cow::Borrowed(b"+OK\r\n")
+}
+fn resp_null_new() -> Cow<'static, [u8]> {
+    Cow::Borrowed(b"$-1\r\n")
+}
 
 // Dynamic response (unchanged in both approaches — allocation is inherent).
 fn resp_bulk(data: &[u8]) -> Cow<'static, [u8]> {
@@ -289,12 +319,12 @@ fn bench_resp_build(c: &mut Criterion) {
 
     // After: Cow::Borrowed — zero allocation.
     g.bench_function("resp_ok_static", |b| b.iter(|| black_box(resp_ok_new())));
-    g.bench_function("resp_null_static", |b| b.iter(|| black_box(resp_null_new())));
+    g.bench_function("resp_null_static", |b| {
+        b.iter(|| black_box(resp_null_new()))
+    });
 
     let value = b"hello world this is a typical value";
-    g.bench_function("resp_bulk_35b", |b| {
-        b.iter(|| black_box(resp_bulk(value)))
-    });
+    g.bench_function("resp_bulk_35b", |b| b.iter(|| black_box(resp_bulk(value))));
 
     let large_value = vec![b'x'; 256];
     g.bench_function("resp_bulk_256b", |b| {
@@ -319,8 +349,7 @@ fn bench_metrics_overhead(c: &mut Criterion) {
 
     g.bench_function("gauge_set", |b| {
         b.iter(|| {
-            metrics::gauge!("kvns_keys_total", "namespace" => "default")
-                .set(black_box(42.0f64))
+            metrics::gauge!("kvns_keys_total", "namespace" => "default").set(black_box(42.0f64))
         })
     });
 

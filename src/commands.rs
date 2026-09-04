@@ -29,7 +29,10 @@ pub(crate) struct MultiState {
 
 impl MultiState {
     fn new() -> Self {
-        Self { queued: Vec::new(), error: false }
+        Self {
+            queued: Vec::new(),
+            error: false,
+        }
     }
 }
 
@@ -556,9 +559,7 @@ pub(crate) fn i64_to_bytes(n: i64) -> Vec<u8> {
 // ── OOM helper ────────────────────────────────────────────────────────────────
 
 fn check_oom_net(db: &mut Db, ns: &str, net: usize) -> bool {
-    if db.used_bytes.saturating_add(net) > db.memory_limit
-        && !db.evict_for_write(ns, net)
-    {
+    if db.used_bytes.saturating_add(net) > db.memory_limit && !db.evict_for_write(ns, net) {
         return false;
     }
     true
@@ -615,7 +616,11 @@ enum ZsetLookup {
 
 async fn read_zset_snapshot(store: &Store, ns: &str, key: &str) -> ZsetLookup {
     let db = store.read_shard(ns, key);
-    match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+    match db
+        .entries
+        .get::<str>(ns.as_ref())
+        .and_then(|m| m.get::<str>(key.as_ref()))
+    {
         None => ZsetLookup::Missing,
         Some(entry) if entry.is_expired() => ZsetLookup::Expired,
         Some(entry) => match entry.value.as_zset() {
@@ -693,7 +698,11 @@ async fn cmd_get(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static, [
 
     let read_state = {
         let db = store.read_shard(&ns, &key);
-        match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+        match db
+            .entries
+            .get::<str>(ns.as_ref())
+            .and_then(|m| m.get::<str>(key.as_ref()))
+        {
             None => ReadGet::Missing,
             Some(entry) if entry.is_expired() => ReadGet::Expired,
             Some(entry) => match entry.value.as_string() {
@@ -736,7 +745,8 @@ async fn cmd_mget(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static, 
     if args.len() < 2 {
         return wrong_args(&args[0]);
     }
-    let keys: Vec<(std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>)> = args[1..].iter().map(|a| parse_ns_key(a)).collect();
+    let keys: Vec<(std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>)> =
+        args[1..].iter().map(|a| parse_ns_key(a)).collect();
     let (out, expired_keys, found_keys, ear_ns) = {
         let guards = store.read_all();
         let mut out = Vec::new();
@@ -746,7 +756,11 @@ async fn cmd_mget(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static, 
         let mut ear_ns: HashSet<String> = HashSet::new();
         for (ns, key) in &keys {
             let db = &guards[store.shard_index(ns, key)];
-            match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+            match db
+                .entries
+                .get::<str>(ns.as_ref())
+                .and_then(|m| m.get::<str>(key.as_ref()))
+            {
                 None => append_null(&mut out),
                 Some(entry) if entry.is_expired() => {
                     expired_keys.push((ns.as_ref().to_owned(), key.as_ref().to_owned()));
@@ -805,7 +819,11 @@ async fn cmd_msetnx(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static
     if args.len() < 3 || !(args.len() - 1).is_multiple_of(2) {
         return wrong_args(&args[0]);
     }
-    let pairs: Vec<(std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>, Vec<u8>)> = args[1..]
+    let pairs: Vec<(
+        std::borrow::Cow<'_, str>,
+        std::borrow::Cow<'_, str>,
+        Vec<u8>,
+    )> = args[1..]
         .chunks(2)
         .map(|c| {
             let (ns, key) = parse_ns_key(&c[0]);
@@ -818,7 +836,10 @@ async fn cmd_msetnx(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static
     // Check that none of the keys exist (non-expired)
     for (ns, key, _) in &pairs {
         let db = &guards[store.shard_index(ns, key)];
-        if let Some(e) = db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref()))
+        if let Some(e) = db
+            .entries
+            .get::<str>(ns.as_ref())
+            .and_then(|m| m.get::<str>(key.as_ref()))
             && !e.is_expired()
         {
             return resp_int(0);
@@ -845,7 +866,10 @@ async fn cmd_setnx(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static,
     let (ns, key) = parse_ns_key(&args[1]);
     let value = args[2].clone();
     let mut db = store.write_shard(&ns, &key);
-    if let Some(e) = db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref()))
+    if let Some(e) = db
+        .entries
+        .get::<str>(ns.as_ref())
+        .and_then(|m| m.get::<str>(key.as_ref()))
         && !e.is_expired()
     {
         return resp_int(0);
@@ -867,7 +891,11 @@ async fn cmd_getset(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static
     let new_value = args[2].clone();
     let mut db = store.write_shard(&ns, &key);
     db.purge_if_expired(&ns, &key);
-    let old = match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+    let old = match db
+        .entries
+        .get::<str>(ns.as_ref())
+        .and_then(|m| m.get::<str>(key.as_ref()))
+    {
         None => resp_null(),
         Some(entry) => match entry.value.as_string() {
             None => return resp_wrongtype(),
@@ -899,7 +927,11 @@ async fn cmd_getdel(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static
         return resp_null();
     }
     // Clone value before releasing borrow, then delete.
-    let val = match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+    let val = match db
+        .entries
+        .get::<str>(ns.as_ref())
+        .and_then(|m| m.get::<str>(key.as_ref()))
+    {
         None => return resp_null(),
         Some(entry) => match entry.value.as_string() {
             None => return resp_wrongtype(),
@@ -926,7 +958,11 @@ async fn cmd_getex(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static,
         return resp_null();
     }
     // Get value first
-    let (val_bytes, _old_expiry) = match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+    let (val_bytes, _old_expiry) = match db
+        .entries
+        .get::<str>(ns.as_ref())
+        .and_then(|m| m.get::<str>(key.as_ref()))
+    {
         None => return resp_null(),
         Some(entry) => match entry.value.as_string() {
             None => return resp_wrongtype(),
@@ -955,21 +991,31 @@ async fn cmd_getex(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static,
         if args.len() < 4 {
             return resp_err_syntax();
         }
-        let amount: u64 = match std::str::from_utf8(&args[3]).ok().and_then(|s| s.parse().ok()) {
+        let amount: u64 = match std::str::from_utf8(&args[3])
+            .ok()
+            .and_then(|s| s.parse().ok())
+        {
             Some(n) => n,
             None => return resp_err_invalid_expire_time(),
         };
         match opt.as_str() {
             "EX" => Some(Some(Instant::now() + Duration::from_secs(amount))),
             "PX" => Some(Some(Instant::now() + Duration::from_millis(amount))),
-            "EXAT" => Some(Some(unix_to_instant(SystemTime::UNIX_EPOCH + Duration::from_secs(amount)))),
-            "PXAT" => Some(Some(unix_to_instant(SystemTime::UNIX_EPOCH + Duration::from_millis(amount)))),
+            "EXAT" => Some(Some(unix_to_instant(
+                SystemTime::UNIX_EPOCH + Duration::from_secs(amount),
+            ))),
+            "PXAT" => Some(Some(unix_to_instant(
+                SystemTime::UNIX_EPOCH + Duration::from_millis(amount),
+            ))),
             _ => return resp_err_syntax(),
         }
     };
 
     if let Some(new_exp) = new_expiry
-        && let Some(entry) = db.entries.get_mut::<str>(ns.as_ref()).and_then(|m| m.get_mut::<str>(key.as_ref()))
+        && let Some(entry) = db
+            .entries
+            .get_mut::<str>(ns.as_ref())
+            .and_then(|m| m.get_mut::<str>(key.as_ref()))
     {
         entry.expiry = new_exp;
         let deadline = new_exp;
@@ -989,7 +1035,11 @@ async fn cmd_append(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static
     let append_data = args[2].clone();
     let mut db = store.write_shard(&ns, &key);
     db.purge_if_expired(&ns, &key);
-    let existing_len: usize = match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+    let existing_len: usize = match db
+        .entries
+        .get::<str>(ns.as_ref())
+        .and_then(|m| m.get::<str>(key.as_ref()))
+    {
         None => 0,
         Some(e) => match e.value.as_string() {
             None => return resp_wrongtype(),
@@ -1017,7 +1067,10 @@ async fn cmd_append(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static
         existing_len,
     ));
     db.used_bytes = db.used_bytes.saturating_add(delta);
-    let nb = db.namespace_bytes.entry(ns.clone().into_owned()).or_insert(0);
+    let nb = db
+        .namespace_bytes
+        .entry(ns.clone().into_owned())
+        .or_insert(0);
     *nb = nb.saturating_add(delta);
     let ns_bytes = *nb;
     let total_bytes = db.used_bytes;
@@ -1035,7 +1088,11 @@ async fn cmd_strlen(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static
     let (ns, key) = parse_ns_key(&args[1]);
     let (resp, expired) = {
         let db = store.read_shard(&ns, &key);
-        match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+        match db
+            .entries
+            .get::<str>(ns.as_ref())
+            .and_then(|m| m.get::<str>(key.as_ref()))
+        {
             None => (resp_int(0), false),
             Some(entry) if entry.is_expired() => (resp_int(0), true),
             Some(entry) => match entry.value.as_string() {
@@ -1098,7 +1155,10 @@ async fn cmd_incrby(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static
         return wrong_args(&args[0]);
     }
     let (ns, key) = parse_ns_key(&args[1]);
-    let by: i64 = match std::str::from_utf8(&args[2]).ok().and_then(|s| s.parse().ok()) {
+    let by: i64 = match std::str::from_utf8(&args[2])
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
         Some(n) => n,
         None => return resp_err_not_integer(),
     };
@@ -1118,7 +1178,10 @@ async fn cmd_decrby(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static
         return wrong_args(&args[0]);
     }
     let (ns, key) = parse_ns_key(&args[1]);
-    let by: i64 = match std::str::from_utf8(&args[2]).ok().and_then(|s| s.parse().ok()) {
+    let by: i64 = match std::str::from_utf8(&args[2])
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
         Some(n) => n,
         None => return resp_err_not_integer(),
     };
@@ -1143,7 +1206,11 @@ async fn cmd_incrbyfloat(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'s
     };
     let mut db = store.write_shard(&ns, &key);
     db.purge_if_expired(&ns, &key);
-    let current: f64 = match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+    let current: f64 = match db
+        .entries
+        .get::<str>(ns.as_ref())
+        .and_then(|m| m.get::<str>(key.as_ref()))
+    {
         None => 0.0,
         Some(entry) => match entry.value.as_string() {
             None => return resp_wrongtype(),
@@ -1158,11 +1225,18 @@ async fn cmd_incrbyfloat(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'s
         return resp_err("increment would produce NaN or Infinity");
     }
     let mut new_value = Vec::with_capacity(24);
-    { use std::io::Write; write!(new_value, "{}", next).unwrap(); }
+    {
+        use std::io::Write;
+        write!(new_value, "{}", next).unwrap();
+    }
     if !check_oom(&mut db, &ns, &key, new_value.len()) {
         return resp_err_oom();
     }
-    let m = db.put_deferred(ns.as_ref(), key.as_ref(), Entry::new(new_value.clone(), None));
+    let m = db.put_deferred(
+        ns.as_ref(),
+        key.as_ref(),
+        Entry::new(new_value.clone(), None),
+    );
     drop(db);
     m.emit();
     resp_bulk(&new_value)
@@ -1183,7 +1257,11 @@ async fn cmd_setrange(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'stat
     let replacement = args[3].clone();
     let mut db = store.write_shard(&ns, &key);
     db.purge_if_expired(&ns, &key);
-    let existing: Vec<u8> = match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+    let existing: Vec<u8> = match db
+        .entries
+        .get::<str>(ns.as_ref())
+        .and_then(|m| m.get::<str>(key.as_ref()))
+    {
         None => vec![],
         Some(entry) => match entry.value.as_string() {
             None => return resp_wrongtype(),
@@ -1227,7 +1305,11 @@ async fn cmd_getrange(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'stat
     };
     let (resp, expired, mark, is_ear) = {
         let db = store.read_shard(&ns, &key);
-        match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+        match db
+            .entries
+            .get::<str>(ns.as_ref())
+            .and_then(|m| m.get::<str>(key.as_ref()))
+        {
             None => (resp_bulk(b""), false, false, false),
             Some(entry) if entry.is_expired() => (resp_bulk(b""), true, false, false),
             Some(entry) => match entry.value.as_string() {
@@ -1279,7 +1361,11 @@ pub(crate) async fn cmd_lpush(args: &[Vec<u8>], store: &Store) -> std::borrow::C
     let new_items = &args[2..];
     let mut db = store.write_shard(&ns, &key);
 
-    let (existing_byte_len, is_new_key) = match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+    let (existing_byte_len, is_new_key) = match db
+        .entries
+        .get::<str>(ns.as_ref())
+        .and_then(|m| m.get::<str>(key.as_ref()))
+    {
         None => (0usize, true),
         Some(e) => match &*e.value {
             Value::List(l) => (l.iter().map(|v| v.len()).sum(), false),
@@ -1320,10 +1406,17 @@ pub(crate) async fn cmd_lpush(args: &[Vec<u8>], store: &Store) -> std::borrow::C
     }
     let len = list.len();
     db.used_bytes = db.used_bytes.saturating_add(net_delta);
-    let nb = db.namespace_bytes.entry(ns.clone().into_owned()).or_insert(0);
+    let nb = db
+        .namespace_bytes
+        .entry(ns.clone().into_owned())
+        .or_insert(0);
     *nb = nb.saturating_add(net_delta);
     let ns_bytes = *nb;
-    let ns_keys = db.entries.get::<str>(ns.as_ref()).map(|m| m.len()).unwrap_or(0);
+    let ns_keys = db
+        .entries
+        .get::<str>(ns.as_ref())
+        .map(|m| m.len())
+        .unwrap_or(0);
     let total_bytes = db.used_bytes;
     let ns_str = ns.as_ref().to_owned();
     db.touch_key_version(&ns, &key);
@@ -1342,7 +1435,11 @@ async fn cmd_rpush(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static,
     let new_items = &args[2..];
     let mut db = store.write_shard(&ns, &key);
 
-    let (existing_byte_len, is_new_key) = match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+    let (existing_byte_len, is_new_key) = match db
+        .entries
+        .get::<str>(ns.as_ref())
+        .and_then(|m| m.get::<str>(key.as_ref()))
+    {
         None => (0usize, true),
         Some(e) => match &*e.value {
             Value::List(l) => (l.iter().map(|v| v.len()).sum(), false),
@@ -1383,10 +1480,17 @@ async fn cmd_rpush(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static,
     }
     let len = list.len();
     db.used_bytes = db.used_bytes.saturating_add(net_delta);
-    let nb = db.namespace_bytes.entry(ns.clone().into_owned()).or_insert(0);
+    let nb = db
+        .namespace_bytes
+        .entry(ns.clone().into_owned())
+        .or_insert(0);
     *nb = nb.saturating_add(net_delta);
     let ns_bytes = *nb;
-    let ns_keys = db.entries.get::<str>(ns.as_ref()).map(|m| m.len()).unwrap_or(0);
+    let ns_keys = db
+        .entries
+        .get::<str>(ns.as_ref())
+        .map(|m| m.len())
+        .unwrap_or(0);
     let total_bytes = db.used_bytes;
     let ns_str = ns.as_ref().to_owned();
     db.touch_key_version(&ns, &key);
@@ -1406,7 +1510,11 @@ async fn cmd_lpushx(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static
     let mut db = store.write_shard(&ns, &key);
     // Expire under the same lock so the existence check and push are atomic.
     db.purge_if_expired(&ns, &key);
-    let existing_byte_len = match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+    let existing_byte_len = match db
+        .entries
+        .get::<str>(ns.as_ref())
+        .and_then(|m| m.get::<str>(key.as_ref()))
+    {
         None => return resp_int(0),
         Some(e) => match &*e.value {
             Value::List(l) => l.iter().map(|v| v.len()).sum::<usize>(),
@@ -1416,19 +1524,41 @@ async fn cmd_lpushx(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static
     let added_byte_len: usize = new_items.iter().map(|v| v.len()).sum();
     let net_delta = Db::entry_size(&ns, &key, existing_byte_len + added_byte_len)
         .saturating_sub(Db::entry_size(&ns, &key, existing_byte_len));
-    if db.used_bytes.saturating_add(net_delta) > db.memory_limit && !db.evict_for_write(&ns, net_delta) {
+    if db.used_bytes.saturating_add(net_delta) > db.memory_limit
+        && !db.evict_for_write(&ns, net_delta)
+    {
         return resp_err_oom();
     }
-    let entry = db.entries.entry(ns.clone().into_owned()).or_default().entry(key.clone().into_owned())
-        .or_insert_with(|| Entry { value: ValueCell::new(Value::List(VecDeque::new())), hits: AtomicU64::new(0), expiry: None });
-    let list = match entry.value_mut() { Value::List(l) => l, _ => unreachable!() };
-    for item in new_items.iter() { list.push_front(item.clone()); }
+    let entry = db
+        .entries
+        .entry(ns.clone().into_owned())
+        .or_default()
+        .entry(key.clone().into_owned())
+        .or_insert_with(|| Entry {
+            value: ValueCell::new(Value::List(VecDeque::new())),
+            hits: AtomicU64::new(0),
+            expiry: None,
+        });
+    let list = match entry.value_mut() {
+        Value::List(l) => l,
+        _ => unreachable!(),
+    };
+    for item in new_items.iter() {
+        list.push_front(item.clone());
+    }
     let len = list.len();
     db.used_bytes = db.used_bytes.saturating_add(net_delta);
-    let nb = db.namespace_bytes.entry(ns.clone().into_owned()).or_insert(0);
+    let nb = db
+        .namespace_bytes
+        .entry(ns.clone().into_owned())
+        .or_insert(0);
     *nb = nb.saturating_add(net_delta);
     let ns_bytes = *nb;
-    let ns_keys = db.entries.get::<str>(ns.as_ref()).map(|m| m.len()).unwrap_or(0);
+    let ns_keys = db
+        .entries
+        .get::<str>(ns.as_ref())
+        .map(|m| m.len())
+        .unwrap_or(0);
     let total_bytes = db.used_bytes;
     let ns_str = ns.as_ref().to_owned();
     db.touch_key_version(&ns, &key);
@@ -1448,7 +1578,11 @@ async fn cmd_rpushx(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static
     let mut db = store.write_shard(&ns, &key);
     // Expire under the same lock so the existence check and push are atomic.
     db.purge_if_expired(&ns, &key);
-    let existing_byte_len = match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+    let existing_byte_len = match db
+        .entries
+        .get::<str>(ns.as_ref())
+        .and_then(|m| m.get::<str>(key.as_ref()))
+    {
         None => return resp_int(0),
         Some(e) => match &*e.value {
             Value::List(l) => l.iter().map(|v| v.len()).sum::<usize>(),
@@ -1458,19 +1592,41 @@ async fn cmd_rpushx(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static
     let added_byte_len: usize = new_items.iter().map(|v| v.len()).sum();
     let net_delta = Db::entry_size(&ns, &key, existing_byte_len + added_byte_len)
         .saturating_sub(Db::entry_size(&ns, &key, existing_byte_len));
-    if db.used_bytes.saturating_add(net_delta) > db.memory_limit && !db.evict_for_write(&ns, net_delta) {
+    if db.used_bytes.saturating_add(net_delta) > db.memory_limit
+        && !db.evict_for_write(&ns, net_delta)
+    {
         return resp_err_oom();
     }
-    let entry = db.entries.entry(ns.clone().into_owned()).or_default().entry(key.clone().into_owned())
-        .or_insert_with(|| Entry { value: ValueCell::new(Value::List(VecDeque::new())), hits: AtomicU64::new(0), expiry: None });
-    let list = match entry.value_mut() { Value::List(l) => l, _ => unreachable!() };
-    for item in new_items.iter() { list.push_back(item.clone()); }
+    let entry = db
+        .entries
+        .entry(ns.clone().into_owned())
+        .or_default()
+        .entry(key.clone().into_owned())
+        .or_insert_with(|| Entry {
+            value: ValueCell::new(Value::List(VecDeque::new())),
+            hits: AtomicU64::new(0),
+            expiry: None,
+        });
+    let list = match entry.value_mut() {
+        Value::List(l) => l,
+        _ => unreachable!(),
+    };
+    for item in new_items.iter() {
+        list.push_back(item.clone());
+    }
     let len = list.len();
     db.used_bytes = db.used_bytes.saturating_add(net_delta);
-    let nb = db.namespace_bytes.entry(ns.clone().into_owned()).or_insert(0);
+    let nb = db
+        .namespace_bytes
+        .entry(ns.clone().into_owned())
+        .or_insert(0);
     *nb = nb.saturating_add(net_delta);
     let ns_bytes = *nb;
-    let ns_keys = db.entries.get::<str>(ns.as_ref()).map(|m| m.len()).unwrap_or(0);
+    let ns_keys = db
+        .entries
+        .get::<str>(ns.as_ref())
+        .map(|m| m.len())
+        .unwrap_or(0);
     let total_bytes = db.used_bytes;
     let ns_str = ns.as_ref().to_owned();
     db.touch_key_version(&ns, &key);
@@ -1519,7 +1675,11 @@ async fn cmd_lpop(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static, 
         Single(Vec<u8>, bool),
         Multi(Vec<Vec<u8>>, bool),
     }
-    let outcome = match db.entries.get_mut::<str>(ns.as_ref()).and_then(|m| m.get_mut::<str>(key.as_ref())) {
+    let outcome = match db
+        .entries
+        .get_mut::<str>(ns.as_ref())
+        .and_then(|m| m.get_mut::<str>(key.as_ref()))
+    {
         None => LPopResult::Null,
         Some(entry) => match entry.value_mut() {
             Value::List(list) => {
@@ -1605,7 +1765,11 @@ async fn cmd_rpop(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static, 
         Single(Vec<u8>, bool),
         Multi(Vec<Vec<u8>>, bool),
     }
-    let outcome = match db.entries.get_mut::<str>(ns.as_ref()).and_then(|m| m.get_mut::<str>(key.as_ref())) {
+    let outcome = match db
+        .entries
+        .get_mut::<str>(ns.as_ref())
+        .and_then(|m| m.get_mut::<str>(key.as_ref()))
+    {
         None => RPopResult::Null,
         Some(entry) => match entry.value_mut() {
             Value::List(list) => {
@@ -1661,7 +1825,11 @@ async fn cmd_llen(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static, 
     let (ns, key) = parse_ns_key(&args[1]);
     let (resp, expired) = {
         let db = store.read_shard(&ns, &key);
-        match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+        match db
+            .entries
+            .get::<str>(ns.as_ref())
+            .and_then(|m| m.get::<str>(key.as_ref()))
+        {
             None => (resp_int(0), false),
             Some(entry) if entry.is_expired() => (resp_int(0), true),
             Some(entry) => match &*entry.value {
@@ -1697,7 +1865,11 @@ async fn cmd_lrange(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static
     };
     let (resp, expired, mark, is_ear) = {
         let db = store.read_shard(&ns, &key);
-        match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+        match db
+            .entries
+            .get::<str>(ns.as_ref())
+            .and_then(|m| m.get::<str>(key.as_ref()))
+        {
             None => (resp_array(&[]), false, false, false),
             Some(entry) if entry.is_expired() => (resp_array(&[]), true, false, false),
             Some(entry) => match &*entry.value {
@@ -1759,7 +1931,11 @@ async fn cmd_lindex(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static
     };
     let (resp, expired, mark, is_ear) = {
         let db = store.read_shard(&ns, &key);
-        match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+        match db
+            .entries
+            .get::<str>(ns.as_ref())
+            .and_then(|m| m.get::<str>(key.as_ref()))
+        {
             None => (resp_null(), false, false, false),
             Some(entry) if entry.is_expired() => (resp_null(), true, false, false),
             Some(entry) => match &*entry.value {
@@ -1813,7 +1989,11 @@ async fn cmd_lset(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static, 
         db.delete(&ns, &key);
         return resp_err_no_such_key();
     }
-    let (resp, modified) = match db.entries.get_mut::<str>(ns.as_ref()).and_then(|m| m.get_mut::<str>(key.as_ref())) {
+    let (resp, modified) = match db
+        .entries
+        .get_mut::<str>(ns.as_ref())
+        .and_then(|m| m.get_mut::<str>(key.as_ref()))
+    {
         None => (resp_err_no_such_key(), false),
         Some(entry) => match entry.value_mut() {
             Value::List(list) => {
@@ -1858,7 +2038,11 @@ async fn cmd_lrem(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static, 
         db.delete(&ns, &key);
         return resp_int(0);
     }
-    let (resp, modified) = match db.entries.get_mut::<str>(ns.as_ref()).and_then(|m| m.get_mut::<str>(key.as_ref())) {
+    let (resp, modified) = match db
+        .entries
+        .get_mut::<str>(ns.as_ref())
+        .and_then(|m| m.get_mut::<str>(key.as_ref()))
+    {
         None => (resp_int(0), false),
         Some(entry) => match entry.value_mut() {
             Value::List(list) => {
@@ -1930,7 +2114,11 @@ async fn cmd_ltrim(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static,
         db.delete(&ns, &key);
         return resp_ok();
     }
-    let (resp, modified) = match db.entries.get_mut::<str>(ns.as_ref()).and_then(|m| m.get_mut::<str>(key.as_ref())) {
+    let (resp, modified) = match db
+        .entries
+        .get_mut::<str>(ns.as_ref())
+        .and_then(|m| m.get_mut::<str>(key.as_ref()))
+    {
         None => (resp_ok(), false),
         Some(entry) => match entry.value_mut() {
             Value::List(list) => {
@@ -1985,7 +2173,11 @@ async fn cmd_linsert(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'stati
         db.delete(&ns, &key);
         return resp_int(0);
     }
-    let (resp, modified) = match db.entries.get_mut::<str>(ns.as_ref()).and_then(|m| m.get_mut::<str>(key.as_ref())) {
+    let (resp, modified) = match db
+        .entries
+        .get_mut::<str>(ns.as_ref())
+        .and_then(|m| m.get_mut::<str>(key.as_ref()))
+    {
         None => (resp_int(0), false),
         Some(entry) => match entry.value_mut() {
             Value::List(list) => match list.iter().position(|e| e == &pivot) {
@@ -2040,63 +2232,67 @@ async fn cmd_lpos(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static, 
         i += 2;
     }
     let (resp, expired) = {
-    let db = store.read_shard(&ns, &key);
-    match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
-        None => (resp_null(), false),
-        Some(entry) if entry.is_expired() => (resp_null(), true),
-        Some(entry) => match &*entry.value {
-            Value::List(list) => {
-                let mut results: Vec<Vec<u8>> = Vec::new();
-                let mut match_count = 0i64;
-                let forward = rank > 0;
-                let skip = if rank > 0 { rank - 1 } else { (-rank) - 1 } as usize;
+        let db = store.read_shard(&ns, &key);
+        match db
+            .entries
+            .get::<str>(ns.as_ref())
+            .and_then(|m| m.get::<str>(key.as_ref()))
+        {
+            None => (resp_null(), false),
+            Some(entry) if entry.is_expired() => (resp_null(), true),
+            Some(entry) => match &*entry.value {
+                Value::List(list) => {
+                    let mut results: Vec<Vec<u8>> = Vec::new();
+                    let mut match_count = 0i64;
+                    let forward = rank > 0;
+                    let skip = if rank > 0 { rank - 1 } else { (-rank) - 1 } as usize;
 
-                if forward {
-                    for (idx, item) in list.iter().enumerate() {
-                        if item == &element {
-                            match_count += 1;
-                            if match_count > skip as i64 {
-                                results.push(i64_to_bytes(idx as i64));
-                                if let Some(c) = count_opt {
-                                    if c > 0 && results.len() >= c {
+                    if forward {
+                        for (idx, item) in list.iter().enumerate() {
+                            if item == &element {
+                                match_count += 1;
+                                if match_count > skip as i64 {
+                                    results.push(i64_to_bytes(idx as i64));
+                                    if let Some(c) = count_opt {
+                                        if c > 0 && results.len() >= c {
+                                            break;
+                                        }
+                                    } else {
                                         break;
                                     }
-                                } else {
-                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        for (idx, item) in list.iter().enumerate().rev() {
+                            if item == &element {
+                                match_count += 1;
+                                if match_count > skip as i64 {
+                                    results.push(i64_to_bytes(idx as i64));
+                                    if let Some(c) = count_opt {
+                                        if c > 0 && results.len() >= c {
+                                            break;
+                                        }
+                                    } else {
+                                        break;
+                                    }
                                 }
                             }
                         }
                     }
-                } else {
-                    for (idx, item) in list.iter().enumerate().rev() {
-                        if item == &element {
-                            match_count += 1;
-                            if match_count > skip as i64 {
-                                results.push(i64_to_bytes(idx as i64));
-                                if let Some(c) = count_opt {
-                                    if c > 0 && results.len() >= c {
-                                        break;
-                                    }
-                                } else {
-                                    break;
-                                }
-                            }
-                        }
-                    }
+
+                    let r = if count_opt.is_some() {
+                        resp_array(&results)
+                    } else if results.is_empty() {
+                        resp_null()
+                    } else {
+                        resp_bulk(&results[0])
+                    };
+                    (r, false)
                 }
-
-                let r = if count_opt.is_some() {
-                    resp_array(&results)
-                } else if results.is_empty() {
-                    resp_null()
-                } else {
-                    resp_bulk(&results[0])
-                };
-                (r, false)
-            }
-            _ => (resp_wrongtype(), false),
-        },
-    }
+                _ => (resp_wrongtype(), false),
+            },
+        }
     };
     if expired {
         cleanup_expired_key(store, &ns, &key).await;
@@ -2117,7 +2313,9 @@ async fn cmd_lmove(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static,
     let dst_idx = store.shard_index(&dst_ns, &dst_key);
     if src_idx == dst_idx {
         let mut db = store.write_shard(&src_ns, &src_key);
-        lmove_same_shard(&mut db, &src_ns, &src_key, &dst_ns, &dst_key, &src_dir, &dst_dir)
+        lmove_same_shard(
+            &mut db, &src_ns, &src_key, &dst_ns, &dst_key, &src_dir, &dst_dir,
+        )
     } else {
         let mut guards = store.write_all();
         let (lo, hi) = (src_idx.min(dst_idx), src_idx.max(dst_idx));
@@ -2127,7 +2325,9 @@ async fn cmd_lmove(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static,
         } else {
             (&mut *right[0], &mut *left[lo])
         };
-        lmove_inner(src_db, dst_db, &src_ns, &src_key, &dst_ns, &dst_key, &src_dir, &dst_dir)
+        lmove_inner(
+            src_db, dst_db, &src_ns, &src_key, &dst_ns, &dst_key, &src_dir, &dst_dir,
+        )
     }
 }
 
@@ -2152,11 +2352,15 @@ fn lmove_same_shard(
         return resp_null();
     }
 
-    let old_src_size = db.entries.get::<str>(src_ns)
+    let old_src_size = db
+        .entries
+        .get::<str>(src_ns)
         .and_then(|m| m.get::<str>(src_key))
         .map(|e| Db::entry_size(src_ns, src_key, e.value.byte_len()))
         .unwrap_or(0);
-    let old_dst_size = db.entries.get::<str>(dst_ns)
+    let old_dst_size = db
+        .entries
+        .get::<str>(dst_ns)
         .and_then(|m| m.get::<str>(dst_key))
         .map(|e| Db::entry_size(dst_ns, dst_key, e.value.byte_len()))
         .unwrap_or(0);
@@ -2169,7 +2373,11 @@ fn lmove_same_shard(
         None => return resp_null(),
         Some(entry) => match entry.value_mut() {
             Value::List(list) => {
-                let el = if src_dir == "LEFT" { list.pop_front() } else { list.pop_back() };
+                let el = if src_dir == "LEFT" {
+                    list.pop_front()
+                } else {
+                    list.pop_back()
+                };
                 match el {
                     None => return resp_null(),
                     Some(v) => v,
@@ -2188,13 +2396,21 @@ fn lmove_same_shard(
     {
         Some(entry) => match entry.value_mut() {
             Value::List(list) => {
-                if dst_dir == "LEFT" { list.push_front(element); } else { list.push_back(element); }
+                if dst_dir == "LEFT" {
+                    list.push_front(element);
+                } else {
+                    list.push_back(element);
+                }
             }
             _ => return resp_wrongtype(),
         },
         None => {
             let mut new_list = VecDeque::new();
-            if dst_dir == "LEFT" { new_list.push_front(element); } else { new_list.push_back(element); }
+            if dst_dir == "LEFT" {
+                new_list.push_front(element);
+            } else {
+                new_list.push_back(element);
+            }
             db.entries.entry(dst_ns.to_owned()).or_default().insert(
                 dst_key.to_owned(),
                 Entry {
@@ -2206,25 +2422,42 @@ fn lmove_same_shard(
         }
     }
 
-    let new_src_size = db.entries.get::<str>(src_ns)
+    let new_src_size = db
+        .entries
+        .get::<str>(src_ns)
         .and_then(|m| m.get::<str>(src_key))
         .map(|e| Db::entry_size(src_ns, src_key, e.value.byte_len()))
         .unwrap_or(0);
-    let new_dst_size = db.entries.get::<str>(dst_ns)
+    let new_dst_size = db
+        .entries
+        .get::<str>(dst_ns)
         .and_then(|m| m.get::<str>(dst_key))
         .map(|e| Db::entry_size(dst_ns, dst_key, e.value.byte_len()))
         .unwrap_or(0);
-    db.used_bytes = db.used_bytes
-        .saturating_sub(old_src_size).saturating_add(new_src_size)
-        .saturating_sub(old_dst_size).saturating_add(new_dst_size);
+    db.used_bytes = db
+        .used_bytes
+        .saturating_sub(old_src_size)
+        .saturating_add(new_src_size)
+        .saturating_sub(old_dst_size)
+        .saturating_add(new_dst_size);
     let nb_src = db.namespace_bytes.entry(src_ns.to_owned()).or_insert(0);
-    *nb_src = nb_src.saturating_sub(old_src_size).saturating_add(new_src_size);
+    *nb_src = nb_src
+        .saturating_sub(old_src_size)
+        .saturating_add(new_src_size);
     let nb_dst = db.namespace_bytes.entry(dst_ns.to_owned()).or_insert(0);
-    *nb_dst = nb_dst.saturating_sub(old_dst_size).saturating_add(new_dst_size);
+    *nb_dst = nb_dst
+        .saturating_sub(old_dst_size)
+        .saturating_add(new_dst_size);
     db.write_version += 1;
     let v = db.write_version;
-    db.key_versions.entry(src_ns.to_owned()).or_default().insert(src_key.to_owned(), v);
-    db.key_versions.entry(dst_ns.to_owned()).or_default().insert(dst_key.to_owned(), v);
+    db.key_versions
+        .entry(src_ns.to_owned())
+        .or_default()
+        .insert(src_key.to_owned(), v);
+    db.key_versions
+        .entry(dst_ns.to_owned())
+        .or_default()
+        .insert(dst_key.to_owned(), v);
 
     result
 }
@@ -2251,11 +2484,15 @@ fn lmove_inner(
     }
 
     // Capture old sizes before any mutation for byte accounting.
-    let old_src_size = src_db.entries.get::<str>(src_ns)
+    let old_src_size = src_db
+        .entries
+        .get::<str>(src_ns)
         .and_then(|m| m.get::<str>(src_key))
         .map(|e| Db::entry_size(src_ns, src_key, e.value.byte_len()))
         .unwrap_or(0);
-    let old_dst_size = dst_db.entries.get::<str>(dst_ns)
+    let old_dst_size = dst_db
+        .entries
+        .get::<str>(dst_ns)
         .and_then(|m| m.get::<str>(dst_key))
         .map(|e| Db::entry_size(dst_ns, dst_key, e.value.byte_len()))
         .unwrap_or(0);
@@ -2319,28 +2556,48 @@ fn lmove_inner(
     }
 
     // Update byte accounting for both keys.
-    let new_src_size = src_db.entries.get::<str>(src_ns)
+    let new_src_size = src_db
+        .entries
+        .get::<str>(src_ns)
         .and_then(|m| m.get::<str>(src_key))
         .map(|e| Db::entry_size(src_ns, src_key, e.value.byte_len()))
         .unwrap_or(0);
-    let new_dst_size = dst_db.entries.get::<str>(dst_ns)
+    let new_dst_size = dst_db
+        .entries
+        .get::<str>(dst_ns)
         .and_then(|m| m.get::<str>(dst_key))
         .map(|e| Db::entry_size(dst_ns, dst_key, e.value.byte_len()))
         .unwrap_or(0);
-    src_db.used_bytes = src_db.used_bytes
-        .saturating_sub(old_src_size).saturating_add(new_src_size);
-    dst_db.used_bytes = dst_db.used_bytes
-        .saturating_sub(old_dst_size).saturating_add(new_dst_size);
+    src_db.used_bytes = src_db
+        .used_bytes
+        .saturating_sub(old_src_size)
+        .saturating_add(new_src_size);
+    dst_db.used_bytes = dst_db
+        .used_bytes
+        .saturating_sub(old_dst_size)
+        .saturating_add(new_dst_size);
     let nb_src = src_db.namespace_bytes.entry(src_ns.to_owned()).or_insert(0);
-    *nb_src = nb_src.saturating_sub(old_src_size).saturating_add(new_src_size);
+    *nb_src = nb_src
+        .saturating_sub(old_src_size)
+        .saturating_add(new_src_size);
     let nb_dst = dst_db.namespace_bytes.entry(dst_ns.to_owned()).or_insert(0);
-    *nb_dst = nb_dst.saturating_sub(old_dst_size).saturating_add(new_dst_size);
+    *nb_dst = nb_dst
+        .saturating_sub(old_dst_size)
+        .saturating_add(new_dst_size);
     src_db.write_version += 1;
     let sv = src_db.write_version;
-    src_db.key_versions.entry(src_ns.to_owned()).or_default().insert(src_key.to_owned(), sv);
+    src_db
+        .key_versions
+        .entry(src_ns.to_owned())
+        .or_default()
+        .insert(src_key.to_owned(), sv);
     dst_db.write_version += 1;
     let dv = dst_db.write_version;
-    dst_db.key_versions.entry(dst_ns.to_owned()).or_default().insert(dst_key.to_owned(), dv);
+    dst_db
+        .key_versions
+        .entry(dst_ns.to_owned())
+        .or_default()
+        .insert(dst_key.to_owned(), dv);
 
     result
 }
@@ -2362,27 +2619,30 @@ async fn cmd_hset(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static, 
 
     db.purge_if_expired(&ns, &key);
 
-    let (existing_byte_len, oom_net, is_new_key): (usize, usize, bool) =
-        match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
-            None => {
-                let value_bytes: usize = pairs.iter().map(|(k, v)| k.len() + v.len()).sum();
-                (0, Db::entry_size(&ns, &key, value_bytes), true)
+    let (existing_byte_len, oom_net, is_new_key): (usize, usize, bool) = match db
+        .entries
+        .get::<str>(ns.as_ref())
+        .and_then(|m| m.get::<str>(key.as_ref()))
+    {
+        None => {
+            let value_bytes: usize = pairs.iter().map(|(k, v)| k.len() + v.len()).sum();
+            (0, Db::entry_size(&ns, &key, value_bytes), true)
+        }
+        Some(e) => match e.value.as_hash() {
+            None => return resp_wrongtype(),
+            Some(h) => {
+                let existing = h.iter().map(|(k, v)| k.len() + v.len()).sum();
+                let net: isize = pairs
+                    .iter()
+                    .map(|(field, value)| match h.get(field.as_slice()) {
+                        None => (field.len() + value.len()) as isize,
+                        Some(old_v) => value.len() as isize - old_v.len() as isize,
+                    })
+                    .sum();
+                (existing, net.max(0) as usize, false)
             }
-            Some(e) => match e.value.as_hash() {
-                None => return resp_wrongtype(),
-                Some(h) => {
-                    let existing = h.iter().map(|(k, v)| k.len() + v.len()).sum();
-                    let net: isize = pairs
-                        .iter()
-                        .map(|(field, value)| match h.get(field.as_slice()) {
-                            None => (field.len() + value.len()) as isize,
-                            Some(old_v) => value.len() as isize - old_v.len() as isize,
-                        })
-                        .sum();
-                    (existing, net.max(0) as usize, false)
-                }
-            },
-        };
+        },
+    };
     if !check_oom_net(&mut db, &ns, oom_net) {
         return resp_err_oom();
     }
@@ -2412,14 +2672,25 @@ async fn cmd_hset(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static, 
 
     // Update memory accounting
     let new_byte_len: usize = hash.iter().map(|(k, v)| k.len() + v.len()).sum();
-    let old_size = if is_new_key { 0 } else { Db::entry_size(&ns, &key, existing_byte_len) };
+    let old_size = if is_new_key {
+        0
+    } else {
+        Db::entry_size(&ns, &key, existing_byte_len)
+    };
     let new_size = Db::entry_size(&ns, &key, new_byte_len);
     let delta = new_size.saturating_sub(old_size);
     db.used_bytes = db.used_bytes.saturating_add(delta);
-    let nb = db.namespace_bytes.entry(ns.clone().into_owned()).or_insert(0);
+    let nb = db
+        .namespace_bytes
+        .entry(ns.clone().into_owned())
+        .or_insert(0);
     *nb = nb.saturating_add(delta);
     let ns_bytes = *nb;
-    let ns_keys = db.entries.get::<str>(ns.as_ref()).map(|m| m.len()).unwrap_or(0);
+    let ns_keys = db
+        .entries
+        .get::<str>(ns.as_ref())
+        .map(|m| m.len())
+        .unwrap_or(0);
     let total_bytes = db.used_bytes;
     let ns_owned = ns.as_ref().to_owned();
     db.touch_key_version(&ns, &key);
@@ -2439,7 +2710,11 @@ async fn cmd_hget(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static, 
     let field = &args[2];
     let (resp, expired, field_found, is_ear) = {
         let db = store.read_shard(&ns, &key);
-        match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+        match db
+            .entries
+            .get::<str>(ns.as_ref())
+            .and_then(|m| m.get::<str>(key.as_ref()))
+        {
             None => (resp_null(), false, false, false),
             Some(entry) if entry.is_expired() => (resp_null(), true, false, false),
             Some(entry) => match entry.value.as_hash() {
@@ -2477,7 +2752,11 @@ async fn cmd_hdel(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static, 
         db.delete(&ns, &key);
         return resp_int(0);
     }
-    let (resp, modified) = match db.entries.get_mut::<str>(ns.as_ref()).and_then(|m| m.get_mut::<str>(key.as_ref())) {
+    let (resp, modified) = match db
+        .entries
+        .get_mut::<str>(ns.as_ref())
+        .and_then(|m| m.get_mut::<str>(key.as_ref()))
+    {
         None => (resp_int(0), false),
         Some(entry) => match entry.value_mut().as_hash_mut() {
             None => return resp_wrongtype(),
@@ -2506,12 +2785,23 @@ async fn cmd_hexists(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'stati
     let field = &args[2];
     let (resp, expired) = {
         let db = store.read_shard(&ns, &key);
-        match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+        match db
+            .entries
+            .get::<str>(ns.as_ref())
+            .and_then(|m| m.get::<str>(key.as_ref()))
+        {
             None => (resp_int(0), false),
             Some(entry) if entry.is_expired() => (resp_int(0), true),
             Some(entry) => match entry.value.as_hash() {
                 None => (resp_wrongtype(), false),
-                Some(h) => (resp_int(if h.contains_key(field.as_slice()) { 1 } else { 0 }), false),
+                Some(h) => (
+                    resp_int(if h.contains_key(field.as_slice()) {
+                        1
+                    } else {
+                        0
+                    }),
+                    false,
+                ),
             },
         }
     };
@@ -2521,7 +2811,11 @@ async fn cmd_hexists(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'stati
     resp
 }
 
-async fn cmd_hgetall(args: &[Vec<u8>], store: &Store, conn: &ConnState) -> std::borrow::Cow<'static, [u8]> {
+async fn cmd_hgetall(
+    args: &[Vec<u8>],
+    store: &Store,
+    conn: &ConnState,
+) -> std::borrow::Cow<'static, [u8]> {
     if args.len() != 2 {
         return wrong_args(&args[0]);
     }
@@ -2533,7 +2827,11 @@ async fn cmd_hgetall(args: &[Vec<u8>], store: &Store, conn: &ConnState) -> std::
     };
     let (resp, expired, found, is_ear) = {
         let db = store.read_shard(&ns, &key);
-        match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+        match db
+            .entries
+            .get::<str>(ns.as_ref())
+            .and_then(|m| m.get::<str>(key.as_ref()))
+        {
             None => (empty, false, false, false),
             Some(entry) if entry.is_expired() => (empty, true, false, false),
             Some(entry) => match entry.value.as_hash() {
@@ -2547,8 +2845,7 @@ async fn cmd_hgetall(args: &[Vec<u8>], store: &Store, conn: &ConnState) -> std::
                     } else {
                         let resp = build_array(
                             h.len() * 2,
-                            h.iter()
-                                .flat_map(|(k, v)| [k.as_slice(), v.as_slice()]),
+                            h.iter().flat_map(|(k, v)| [k.as_slice(), v.as_slice()]),
                         );
                         (resp, false, true, is_ear)
                     }
@@ -2573,7 +2870,11 @@ async fn cmd_hkeys(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static,
     let (ns, key) = parse_ns_key(&args[1]);
     let (resp, expired, found, is_ear) = {
         let db = store.read_shard(&ns, &key);
-        match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+        match db
+            .entries
+            .get::<str>(ns.as_ref())
+            .and_then(|m| m.get::<str>(key.as_ref()))
+        {
             None => (resp_array(&[]), false, false, false),
             Some(entry) if entry.is_expired() => (resp_array(&[]), true, false, false),
             Some(entry) => match entry.value.as_hash() {
@@ -2602,7 +2903,11 @@ async fn cmd_hvals(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static,
     let (ns, key) = parse_ns_key(&args[1]);
     let (resp, expired, found, is_ear) = {
         let db = store.read_shard(&ns, &key);
-        match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+        match db
+            .entries
+            .get::<str>(ns.as_ref())
+            .and_then(|m| m.get::<str>(key.as_ref()))
+        {
             None => (resp_array(&[]), false, false, false),
             Some(entry) if entry.is_expired() => (resp_array(&[]), true, false, false),
             Some(entry) => match entry.value.as_hash() {
@@ -2631,7 +2936,11 @@ async fn cmd_hlen(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static, 
     let (ns, key) = parse_ns_key(&args[1]);
     let (resp, expired) = {
         let db = store.read_shard(&ns, &key);
-        match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+        match db
+            .entries
+            .get::<str>(ns.as_ref())
+            .and_then(|m| m.get::<str>(key.as_ref()))
+        {
             None => (resp_int(0), false),
             Some(entry) if entry.is_expired() => (resp_int(0), true),
             Some(entry) => match entry.value.as_hash() {
@@ -2655,7 +2964,11 @@ async fn cmd_hmget(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static,
     let nulls = resp_array_of_nulls(fields.len());
     let (resp, expired, found, is_ear) = {
         let db = store.read_shard(&ns, &key);
-        match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+        match db
+            .entries
+            .get::<str>(ns.as_ref())
+            .and_then(|m| m.get::<str>(key.as_ref()))
+        {
             None => (nulls, false, false, false),
             Some(entry) if entry.is_expired() => (nulls, true, false, false),
             Some(entry) => match entry.value.as_hash() {
@@ -2700,7 +3013,11 @@ async fn cmd_hincrby(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'stati
     let mut db = store.write_shard(&ns, &key);
     db.purge_if_expired(&ns, &key);
 
-    let current: i64 = match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+    let current: i64 = match db
+        .entries
+        .get::<str>(ns.as_ref())
+        .and_then(|m| m.get::<str>(key.as_ref()))
+    {
         None => 0,
         Some(entry) => match entry.value.as_hash() {
             None => return resp_wrongtype(),
@@ -2756,7 +3073,11 @@ async fn cmd_hincrbyfloat(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'
     let mut db = store.write_shard(&ns, &key);
     db.purge_if_expired(&ns, &key);
 
-    let current: f64 = match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+    let current: f64 = match db
+        .entries
+        .get::<str>(ns.as_ref())
+        .and_then(|m| m.get::<str>(key.as_ref()))
+    {
         None => 0.0,
         Some(entry) => match entry.value.as_hash() {
             None => return resp_wrongtype(),
@@ -2817,7 +3138,11 @@ async fn cmd_hrandfield(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'st
 
     let (resp, expired, mark, is_ear) = {
         let db = store.read_shard(&ns, &key);
-        match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+        match db
+            .entries
+            .get::<str>(ns.as_ref())
+            .and_then(|m| m.get::<str>(key.as_ref()))
+        {
             Some(entry) if entry.is_expired() => {
                 let resp = if count_opt.is_some() {
                     resp_array(&[])
@@ -2901,25 +3226,28 @@ async fn cmd_sadd(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static, 
     let mut db = store.write_shard(&ns, &key);
     db.purge_if_expired(&ns, &key);
 
-    let (existing_byte_len, oom_net, is_new_key): (usize, usize, bool) =
-        match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
-            None => {
-                let value_bytes: usize = members.iter().map(|m| m.len()).sum();
-                (0, Db::entry_size(&ns, &key, value_bytes), true)
+    let (existing_byte_len, oom_net, is_new_key): (usize, usize, bool) = match db
+        .entries
+        .get::<str>(ns.as_ref())
+        .and_then(|m| m.get::<str>(key.as_ref()))
+    {
+        None => {
+            let value_bytes: usize = members.iter().map(|m| m.len()).sum();
+            (0, Db::entry_size(&ns, &key, value_bytes), true)
+        }
+        Some(e) => match e.value.as_set() {
+            None => return resp_wrongtype(),
+            Some(s) => {
+                let existing = s.iter().map(|v| v.len()).sum();
+                let net: usize = members
+                    .iter()
+                    .filter(|m| !s.contains(m.as_slice()))
+                    .map(|m| m.len())
+                    .sum();
+                (existing, net, false)
             }
-            Some(e) => match e.value.as_set() {
-                None => return resp_wrongtype(),
-                Some(s) => {
-                    let existing = s.iter().map(|v| v.len()).sum();
-                    let net: usize = members
-                        .iter()
-                        .filter(|m| !s.contains(m.as_slice()))
-                        .map(|m| m.len())
-                        .sum();
-                    (existing, net, false)
-                }
-            },
-        };
+        },
+    };
     if !check_oom_net(&mut db, &ns, oom_net) {
         return resp_err_oom();
     }
@@ -2947,11 +3275,18 @@ async fn cmd_sadd(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static, 
 
     // Update memory
     let new_byte_len: usize = set.iter().map(|v| v.len()).sum();
-    let old_size = if is_new_key { 0 } else { Db::entry_size(&ns, &key, existing_byte_len) };
+    let old_size = if is_new_key {
+        0
+    } else {
+        Db::entry_size(&ns, &key, existing_byte_len)
+    };
     let new_size = Db::entry_size(&ns, &key, new_byte_len);
     let delta = new_size.saturating_sub(old_size);
     db.used_bytes = db.used_bytes.saturating_add(delta);
-    let nb = db.namespace_bytes.entry(ns.clone().into_owned()).or_insert(0);
+    let nb = db
+        .namespace_bytes
+        .entry(ns.clone().into_owned())
+        .or_insert(0);
     *nb = nb.saturating_add(delta);
     let ns_bytes = *nb;
     let total_bytes = db.used_bytes;
@@ -2980,7 +3315,11 @@ async fn cmd_srem(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static, 
         db.delete(&ns, &key);
         return resp_int(0);
     }
-    let (resp, modified) = match db.entries.get_mut::<str>(ns.as_ref()).and_then(|m| m.get_mut::<str>(key.as_ref())) {
+    let (resp, modified) = match db
+        .entries
+        .get_mut::<str>(ns.as_ref())
+        .and_then(|m| m.get_mut::<str>(key.as_ref()))
+    {
         None => (resp_int(0), false),
         Some(entry) => match entry.value_mut().as_set_mut() {
             None => return resp_wrongtype(),
@@ -3008,7 +3347,11 @@ async fn cmd_smembers(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'stat
     let (ns, key) = parse_ns_key(&args[1]);
     let (resp, expired, mark, is_ear) = {
         let db = store.read_shard(&ns, &key);
-        match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+        match db
+            .entries
+            .get::<str>(ns.as_ref())
+            .and_then(|m| m.get::<str>(key.as_ref()))
+        {
             None => (resp_array(&[]), false, false, false),
             Some(entry) if entry.is_expired() => (resp_array(&[]), true, false, false),
             Some(entry) => match entry.value.as_set() {
@@ -3039,7 +3382,11 @@ async fn cmd_scard(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static,
     let (ns, key) = parse_ns_key(&args[1]);
     let (resp, expired) = {
         let db = store.read_shard(&ns, &key);
-        match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+        match db
+            .entries
+            .get::<str>(ns.as_ref())
+            .and_then(|m| m.get::<str>(key.as_ref()))
+        {
             None => (resp_int(0), false),
             Some(entry) if entry.is_expired() => (resp_int(0), true),
             Some(entry) => match entry.value.as_set() {
@@ -3062,7 +3409,11 @@ async fn cmd_sismember(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'sta
     let member = &args[2];
     let (resp, expired, mark, is_ear) = {
         let db = store.read_shard(&ns, &key);
-        match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+        match db
+            .entries
+            .get::<str>(ns.as_ref())
+            .and_then(|m| m.get::<str>(key.as_ref()))
+        {
             None => (resp_int(0), false, false, false),
             Some(entry) if entry.is_expired() => (resp_int(0), true, false, false),
             Some(entry) => match entry.value.as_set() {
@@ -3096,7 +3447,11 @@ async fn cmd_smismember(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'st
     let members = &args[2..];
     let (resp, expired, mark, is_ear) = {
         let db = store.read_shard(&ns, &key);
-        match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+        match db
+            .entries
+            .get::<str>(ns.as_ref())
+            .and_then(|m| m.get::<str>(key.as_ref()))
+        {
             None => {
                 let mut out = Vec::new();
                 append_array_header(&mut out, members.len());
@@ -3147,7 +3502,11 @@ async fn cmd_sunion(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static
         for raw_key in &args[1..] {
             let (ns, key) = parse_ns_key(raw_key);
             let db = &guards[store.shard_index(&ns, &key)];
-            match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+            match db
+                .entries
+                .get::<str>(ns.as_ref())
+                .and_then(|m| m.get::<str>(key.as_ref()))
+            {
                 None => {}
                 Some(entry) if entry.is_expired() => {
                     expired.push((ns.into_owned(), key.into_owned()));
@@ -3183,7 +3542,11 @@ async fn cmd_sinter(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static
     for raw_key in &args[1..] {
         let (ns, key) = parse_ns_key(raw_key);
         let db = &guards[store.shard_index(&ns, &key)];
-        match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+        match db
+            .entries
+            .get::<str>(ns.as_ref())
+            .and_then(|m| m.get::<str>(key.as_ref()))
+        {
             // Missing or expired key means empty intersection.
             None => return resp_array(&[]),
             Some(entry) if entry.is_expired() => return resp_array(&[]),
@@ -3225,7 +3588,11 @@ async fn cmd_sdiff(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static,
     for (idx, raw_key) in args[1..].iter().enumerate() {
         let (ns, key) = parse_ns_key(raw_key);
         let db = &guards[store.shard_index(&ns, &key)];
-        match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+        match db
+            .entries
+            .get::<str>(ns.as_ref())
+            .and_then(|m| m.get::<str>(key.as_ref()))
+        {
             None => {
                 if idx == 0 {
                     return resp_array(&[]);
@@ -3278,7 +3645,11 @@ async fn cmd_sunionstore(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'s
             db.delete(&ns, &key);
             continue;
         }
-        match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+        match db
+            .entries
+            .get::<str>(ns.as_ref())
+            .and_then(|m| m.get::<str>(key.as_ref()))
+        {
             None => {}
             Some(entry) => match entry.value.as_set() {
                 None => return resp_wrongtype(),
@@ -3309,7 +3680,8 @@ async fn cmd_sinterstore(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'s
     }
     let (dst_ns, dst_key) = parse_ns_key(&args[1]);
     let mut guards = store.write_all();
-    let parsed: Vec<(std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>)> = args[2..].iter().map(|raw| parse_ns_key(raw)).collect();
+    let parsed: Vec<(std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>)> =
+        args[2..].iter().map(|raw| parse_ns_key(raw)).collect();
     for (ns, key) in &parsed {
         let db = &mut guards[store.shard_index(ns, key)];
         if db
@@ -3330,7 +3702,11 @@ async fn cmd_sinterstore(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'s
         let mut empty = false;
         for (ns, key) in &parsed {
             let db = &guards[store.shard_index(ns, key)];
-            match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+            match db
+                .entries
+                .get::<str>(ns.as_ref())
+                .and_then(|m| m.get::<str>(key.as_ref()))
+            {
                 None => {
                     empty = true;
                     break;
@@ -3390,7 +3766,8 @@ async fn cmd_sdiffstore(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'st
     }
     let (dst_ns, dst_key) = parse_ns_key(&args[1]);
     let mut guards = store.write_all();
-    let parsed: Vec<(std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>)> = args[2..].iter().map(|raw| parse_ns_key(raw)).collect();
+    let parsed: Vec<(std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>)> =
+        args[2..].iter().map(|raw| parse_ns_key(raw)).collect();
     for (ns, key) in &parsed {
         let db = &mut guards[store.shard_index(ns, key)];
         if db
@@ -3408,7 +3785,11 @@ async fn cmd_sdiffstore(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'st
         let mut sets: Vec<Option<&HashSet<Vec<u8>>>> = Vec::new();
         for (ns, key) in &parsed {
             let db = &guards[store.shard_index(ns, key)];
-            match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+            match db
+                .entries
+                .get::<str>(ns.as_ref())
+                .and_then(|m| m.get::<str>(key.as_ref()))
+            {
                 None => sets.push(None),
                 Some(entry) => match entry.value.as_set() {
                     None => {
@@ -3427,7 +3808,8 @@ async fn cmd_sdiffstore(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'st
                 Some(first) => {
                     let mut out = HashSet::new();
                     for member in first {
-                        let present_elsewhere = sets[1..].iter().flatten().any(|s| s.contains(member));
+                        let present_elsewhere =
+                            sets[1..].iter().flatten().any(|s| s.contains(member));
                         if !present_elsewhere {
                             out.insert(member.clone());
                         }
@@ -3501,11 +3883,15 @@ fn smove_same_shard(
         return resp_int(0);
     }
 
-    let old_src_size = db.entries.get::<str>(src_ns)
+    let old_src_size = db
+        .entries
+        .get::<str>(src_ns)
         .and_then(|m| m.get::<str>(src_key))
         .map(|e| Db::entry_size(src_ns, src_key, e.value.byte_len()))
         .unwrap_or(0);
-    let old_dst_size = db.entries.get::<str>(dst_ns)
+    let old_dst_size = db
+        .entries
+        .get::<str>(dst_ns)
         .and_then(|m| m.get::<str>(dst_key))
         .map(|e| Db::entry_size(dst_ns, dst_key, e.value.byte_len()))
         .unwrap_or(0);
@@ -3532,7 +3918,9 @@ fn smove_same_shard(
         .and_then(|m| m.get_mut::<str>(dst_key))
     {
         Some(entry) => match entry.value_mut().as_set_mut() {
-            Some(s) => { s.insert(member); }
+            Some(s) => {
+                s.insert(member);
+            }
             None => return resp_wrongtype(),
         },
         None => {
@@ -3549,25 +3937,42 @@ fn smove_same_shard(
         }
     }
 
-    let new_src_size = db.entries.get::<str>(src_ns)
+    let new_src_size = db
+        .entries
+        .get::<str>(src_ns)
         .and_then(|m| m.get::<str>(src_key))
         .map(|e| Db::entry_size(src_ns, src_key, e.value.byte_len()))
         .unwrap_or(0);
-    let new_dst_size = db.entries.get::<str>(dst_ns)
+    let new_dst_size = db
+        .entries
+        .get::<str>(dst_ns)
         .and_then(|m| m.get::<str>(dst_key))
         .map(|e| Db::entry_size(dst_ns, dst_key, e.value.byte_len()))
         .unwrap_or(0);
-    db.used_bytes = db.used_bytes
-        .saturating_sub(old_src_size).saturating_add(new_src_size)
-        .saturating_sub(old_dst_size).saturating_add(new_dst_size);
+    db.used_bytes = db
+        .used_bytes
+        .saturating_sub(old_src_size)
+        .saturating_add(new_src_size)
+        .saturating_sub(old_dst_size)
+        .saturating_add(new_dst_size);
     let nb_src = db.namespace_bytes.entry(src_ns.to_owned()).or_insert(0);
-    *nb_src = nb_src.saturating_sub(old_src_size).saturating_add(new_src_size);
+    *nb_src = nb_src
+        .saturating_sub(old_src_size)
+        .saturating_add(new_src_size);
     let nb_dst = db.namespace_bytes.entry(dst_ns.to_owned()).or_insert(0);
-    *nb_dst = nb_dst.saturating_sub(old_dst_size).saturating_add(new_dst_size);
+    *nb_dst = nb_dst
+        .saturating_sub(old_dst_size)
+        .saturating_add(new_dst_size);
     db.write_version += 1;
     let v = db.write_version;
-    db.key_versions.entry(src_ns.to_owned()).or_default().insert(src_key.to_owned(), v);
-    db.key_versions.entry(dst_ns.to_owned()).or_default().insert(dst_key.to_owned(), v);
+    db.key_versions
+        .entry(src_ns.to_owned())
+        .or_default()
+        .insert(src_key.to_owned(), v);
+    db.key_versions
+        .entry(dst_ns.to_owned())
+        .or_default()
+        .insert(dst_key.to_owned(), v);
 
     resp_int(1)
 }
@@ -3591,11 +3996,15 @@ fn smove_inner(
         return resp_int(0);
     }
 
-    let old_src_size = src_db.entries.get::<str>(src_ns)
+    let old_src_size = src_db
+        .entries
+        .get::<str>(src_ns)
         .and_then(|m| m.get::<str>(src_key))
         .map(|e| Db::entry_size(src_ns, src_key, e.value.byte_len()))
         .unwrap_or(0);
-    let old_dst_size = dst_db.entries.get::<str>(dst_ns)
+    let old_dst_size = dst_db
+        .entries
+        .get::<str>(dst_ns)
         .and_then(|m| m.get::<str>(dst_key))
         .map(|e| Db::entry_size(dst_ns, dst_key, e.value.byte_len()))
         .unwrap_or(0);
@@ -3622,7 +4031,9 @@ fn smove_inner(
         .and_then(|m| m.get_mut::<str>(dst_key))
     {
         Some(entry) => match entry.value_mut().as_set_mut() {
-            Some(s) => { s.insert(member); }
+            Some(s) => {
+                s.insert(member);
+            }
             None => return resp_wrongtype(),
         },
         None => {
@@ -3639,28 +4050,48 @@ fn smove_inner(
         }
     }
 
-    let new_src_size = src_db.entries.get::<str>(src_ns)
+    let new_src_size = src_db
+        .entries
+        .get::<str>(src_ns)
         .and_then(|m| m.get::<str>(src_key))
         .map(|e| Db::entry_size(src_ns, src_key, e.value.byte_len()))
         .unwrap_or(0);
-    let new_dst_size = dst_db.entries.get::<str>(dst_ns)
+    let new_dst_size = dst_db
+        .entries
+        .get::<str>(dst_ns)
         .and_then(|m| m.get::<str>(dst_key))
         .map(|e| Db::entry_size(dst_ns, dst_key, e.value.byte_len()))
         .unwrap_or(0);
-    src_db.used_bytes = src_db.used_bytes
-        .saturating_sub(old_src_size).saturating_add(new_src_size);
-    dst_db.used_bytes = dst_db.used_bytes
-        .saturating_sub(old_dst_size).saturating_add(new_dst_size);
+    src_db.used_bytes = src_db
+        .used_bytes
+        .saturating_sub(old_src_size)
+        .saturating_add(new_src_size);
+    dst_db.used_bytes = dst_db
+        .used_bytes
+        .saturating_sub(old_dst_size)
+        .saturating_add(new_dst_size);
     let nb_src = src_db.namespace_bytes.entry(src_ns.to_owned()).or_insert(0);
-    *nb_src = nb_src.saturating_sub(old_src_size).saturating_add(new_src_size);
+    *nb_src = nb_src
+        .saturating_sub(old_src_size)
+        .saturating_add(new_src_size);
     let nb_dst = dst_db.namespace_bytes.entry(dst_ns.to_owned()).or_insert(0);
-    *nb_dst = nb_dst.saturating_sub(old_dst_size).saturating_add(new_dst_size);
+    *nb_dst = nb_dst
+        .saturating_sub(old_dst_size)
+        .saturating_add(new_dst_size);
     src_db.write_version += 1;
     let sv = src_db.write_version;
-    src_db.key_versions.entry(src_ns.to_owned()).or_default().insert(src_key.to_owned(), sv);
+    src_db
+        .key_versions
+        .entry(src_ns.to_owned())
+        .or_default()
+        .insert(src_key.to_owned(), sv);
     dst_db.write_version += 1;
     let dv = dst_db.write_version;
-    dst_db.key_versions.entry(dst_ns.to_owned()).or_default().insert(dst_key.to_owned(), dv);
+    dst_db
+        .key_versions
+        .entry(dst_ns.to_owned())
+        .or_default()
+        .insert(dst_key.to_owned(), dv);
 
     resp_int(1)
 }
@@ -3697,8 +4128,19 @@ async fn cmd_spop(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static, 
         };
     }
 
-    let (resp, modified) = match db.entries.get_mut::<str>(ns.as_ref()).and_then(|m| m.get_mut::<str>(key.as_ref())) {
-        None => (if count.is_some() { resp_array(&[]) } else { resp_null() }, false),
+    let (resp, modified) = match db
+        .entries
+        .get_mut::<str>(ns.as_ref())
+        .and_then(|m| m.get_mut::<str>(key.as_ref()))
+    {
+        None => (
+            if count.is_some() {
+                resp_array(&[])
+            } else {
+                resp_null()
+            },
+            false,
+        ),
         Some(entry) => match entry.value_mut().as_set_mut() {
             None => return resp_wrongtype(),
             Some(s) => {
@@ -3748,13 +4190,25 @@ async fn cmd_srandmember(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'s
 
     let (resp, expired, mark, is_ear) = {
         let db = store.read_shard(&ns, &key);
-        match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+        match db
+            .entries
+            .get::<str>(ns.as_ref())
+            .and_then(|m| m.get::<str>(key.as_ref()))
+        {
             None => {
-                let r = if count_opt.is_some() { resp_array(&[]) } else { resp_null() };
+                let r = if count_opt.is_some() {
+                    resp_array(&[])
+                } else {
+                    resp_null()
+                };
                 (r, false, false, false)
             }
             Some(entry) if entry.is_expired() => {
-                let r = if count_opt.is_some() { resp_array(&[]) } else { resp_null() };
+                let r = if count_opt.is_some() {
+                    resp_array(&[])
+                } else {
+                    resp_null()
+                };
                 (r, true, false, false)
             }
             Some(entry) => match entry.value.as_set() {
@@ -3870,7 +4324,10 @@ async fn cmd_zadd(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static, 
     let mut db = store.write_shard(&ns, &key);
     db.purge_if_expired(&ns, &key);
     // Validate type
-    if let Some(e) = db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref()))
+    if let Some(e) = db
+        .entries
+        .get::<str>(ns.as_ref())
+        .and_then(|m| m.get::<str>(key.as_ref()))
         && e.value.as_zset().is_none()
     {
         return resp_wrongtype();
@@ -4037,7 +4494,11 @@ async fn cmd_zrange(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static
 
     let (resp, expired, mark, is_ear) = {
         let db = store.read_shard(&ns, &key);
-        match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+        match db
+            .entries
+            .get::<str>(ns.as_ref())
+            .and_then(|m| m.get::<str>(key.as_ref()))
+        {
             None => (resp_array(&[]), false, false, false),
             Some(entry) if entry.is_expired() => (resp_array(&[]), true, false, false),
             Some(entry) => match entry.value.as_zset() {
@@ -4292,7 +4753,11 @@ async fn cmd_zrangebyscore(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<
 
     let (resp, expired, mark, is_ear) = {
         let db = store.read_shard(&ns, &key);
-        match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+        match db
+            .entries
+            .get::<str>(ns.as_ref())
+            .and_then(|m| m.get::<str>(key.as_ref()))
+        {
             None => (resp_array(&[]), false, false, false),
             Some(entry) if entry.is_expired() => (resp_array(&[]), true, false, false),
             Some(entry) => match entry.value.as_zset() {
@@ -4388,7 +4853,11 @@ async fn cmd_zrevrangebyscore(args: &[Vec<u8>], store: &Store) -> std::borrow::C
 
     let (resp, expired, mark, is_ear) = {
         let db = store.read_shard(&ns, &key);
-        match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+        match db
+            .entries
+            .get::<str>(ns.as_ref())
+            .and_then(|m| m.get::<str>(key.as_ref()))
+        {
             None => (resp_array(&[]), false, false, false),
             Some(entry) if entry.is_expired() => (resp_array(&[]), true, false, false),
             Some(entry) => match entry.value.as_zset() {
@@ -4459,7 +4928,11 @@ async fn cmd_zrevrange(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'sta
 
     let (resp, expired, mark, is_ear) = {
         let db = store.read_shard(&ns, &key);
-        match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+        match db
+            .entries
+            .get::<str>(ns.as_ref())
+            .and_then(|m| m.get::<str>(key.as_ref()))
+        {
             None => (resp_array(&[]), false, false, false),
             Some(entry) if entry.is_expired() => (resp_array(&[]), true, false, false),
             Some(entry) => match entry.value.as_zset() {
@@ -4668,7 +5141,11 @@ async fn cmd_zrem(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static, 
         db.delete(&ns, &key);
         return resp_int(0);
     }
-    let (resp, modified) = match db.entries.get_mut::<str>(ns.as_ref()).and_then(|m| m.get_mut::<str>(key.as_ref())) {
+    let (resp, modified) = match db
+        .entries
+        .get_mut::<str>(ns.as_ref())
+        .and_then(|m| m.get_mut::<str>(key.as_ref()))
+    {
         None => (resp_int(0), false),
         Some(entry) => match entry.value_mut().as_zset_mut() {
             None => return resp_wrongtype(),
@@ -4711,7 +5188,11 @@ async fn cmd_zcard(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static,
         db.delete(&ns, &key);
         return resp_int(0);
     }
-    match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+    match db
+        .entries
+        .get::<str>(ns.as_ref())
+        .and_then(|m| m.get::<str>(key.as_ref()))
+    {
         None => resp_int(0),
         Some(entry) => match entry.value.as_zset() {
             None => resp_wrongtype(),
@@ -4743,7 +5224,11 @@ async fn cmd_zcount(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static
         db.delete(&ns, &key);
         return resp_int(0);
     }
-    match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+    match db
+        .entries
+        .get::<str>(ns.as_ref())
+        .and_then(|m| m.get::<str>(key.as_ref()))
+    {
         None => resp_int(0),
         Some(entry) => match entry.value.as_zset() {
             None => resp_wrongtype(),
@@ -4787,7 +5272,11 @@ async fn cmd_zincrby(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'stati
     let mut db = store.write_shard(&ns, &key);
     db.purge_if_expired(&ns, &key);
 
-    let current_score: f64 = match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+    let current_score: f64 = match db
+        .entries
+        .get::<str>(ns.as_ref())
+        .and_then(|m| m.get::<str>(key.as_ref()))
+    {
         None => 0.0,
         Some(entry) => match entry.value.as_zset() {
             None => return resp_wrongtype(),
@@ -4851,7 +5340,11 @@ async fn cmd_zrangebylex(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'s
 
     let (resp, expired, mark, is_ear) = {
         let db = store.read_shard(&ns, &key);
-        match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+        match db
+            .entries
+            .get::<str>(ns.as_ref())
+            .and_then(|m| m.get::<str>(key.as_ref()))
+        {
             Some(entry) if entry.is_expired() => (resp_array(&[]), true, false, false),
             None => (resp_array(&[]), false, false, false),
             Some(entry) => match entry.value.as_zset() {
@@ -4910,7 +5403,11 @@ async fn cmd_zlexcount(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'sta
         db.delete(&ns, &key);
         return resp_int(0);
     }
-    match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+    match db
+        .entries
+        .get::<str>(ns.as_ref())
+        .and_then(|m| m.get::<str>(key.as_ref()))
+    {
         None => resp_int(0),
         Some(entry) => match entry.value.as_zset() {
             None => resp_wrongtype(),
@@ -4955,7 +5452,11 @@ async fn cmd_zremrangebyrank(args: &[Vec<u8>], store: &Store) -> std::borrow::Co
         db.delete(&ns, &key);
         return resp_int(0);
     }
-    let (resp, modified) = match db.entries.get_mut::<str>(ns.as_ref()).and_then(|m| m.get_mut::<str>(key.as_ref())) {
+    let (resp, modified) = match db
+        .entries
+        .get_mut::<str>(ns.as_ref())
+        .and_then(|m| m.get_mut::<str>(key.as_ref()))
+    {
         None => (resp_int(0), false),
         Some(entry) => match entry.value_mut().as_zset_mut() {
             None => return resp_wrongtype(),
@@ -5015,7 +5516,11 @@ async fn cmd_zremrangebyscore(args: &[Vec<u8>], store: &Store) -> std::borrow::C
         db.delete(&ns, &key);
         return resp_int(0);
     }
-    let (resp, modified) = match db.entries.get_mut::<str>(ns.as_ref()).and_then(|m| m.get_mut::<str>(key.as_ref())) {
+    let (resp, modified) = match db
+        .entries
+        .get_mut::<str>(ns.as_ref())
+        .and_then(|m| m.get_mut::<str>(key.as_ref()))
+    {
         None => (resp_int(0), false),
         Some(entry) => match entry.value_mut().as_zset_mut() {
             None => return resp_wrongtype(),
@@ -5075,7 +5580,11 @@ async fn cmd_zremrangebylex(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow
         db.delete(&ns, &key);
         return resp_int(0);
     }
-    let (resp, modified) = match db.entries.get_mut::<str>(ns.as_ref()).and_then(|m| m.get_mut::<str>(key.as_ref())) {
+    let (resp, modified) = match db
+        .entries
+        .get_mut::<str>(ns.as_ref())
+        .and_then(|m| m.get_mut::<str>(key.as_ref()))
+    {
         None => (resp_int(0), false),
         Some(entry) => match entry.value_mut().as_zset_mut() {
             None => return resp_wrongtype(),
@@ -5131,7 +5640,11 @@ async fn cmd_zpopmin(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'stati
         db.delete(&ns, &key);
         return resp_array(&[]);
     }
-    let (resp, modified) = match db.entries.get_mut::<str>(ns.as_ref()).and_then(|m| m.get_mut::<str>(key.as_ref())) {
+    let (resp, modified) = match db
+        .entries
+        .get_mut::<str>(ns.as_ref())
+        .and_then(|m| m.get_mut::<str>(key.as_ref()))
+    {
         None => (resp_array(&[]), false),
         Some(entry) => match entry.value_mut().as_zset_mut() {
             None => return resp_wrongtype(),
@@ -5184,7 +5697,11 @@ async fn cmd_zpopmax(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'stati
         db.delete(&ns, &key);
         return resp_array(&[]);
     }
-    let (resp, modified) = match db.entries.get_mut::<str>(ns.as_ref()).and_then(|m| m.get_mut::<str>(key.as_ref())) {
+    let (resp, modified) = match db
+        .entries
+        .get_mut::<str>(ns.as_ref())
+        .and_then(|m| m.get_mut::<str>(key.as_ref()))
+    {
         None => (resp_array(&[]), false),
         Some(entry) => match entry.value_mut().as_zset_mut() {
             None => return resp_wrongtype(),
@@ -5231,7 +5748,11 @@ async fn cmd_zrandmember(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'s
 
     let (resp, expired, mark, is_ear) = {
         let db = store.read_shard(&ns, &key);
-        match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+        match db
+            .entries
+            .get::<str>(ns.as_ref())
+            .and_then(|m| m.get::<str>(key.as_ref()))
+        {
             Some(entry) if entry.is_expired() => {
                 let resp = if count_opt.is_some() {
                     resp_array(&[])
@@ -5331,9 +5852,15 @@ async fn cmd_exists(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static
         for raw_key in &args[1..] {
             let (ns, key) = parse_ns_key(raw_key);
             let db = &guards[store.shard_index(&ns, &key)];
-            match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+            match db
+                .entries
+                .get::<str>(ns.as_ref())
+                .and_then(|m| m.get::<str>(key.as_ref()))
+            {
                 None => {}
-                Some(entry) if entry.is_expired() => expired_keys.push((ns.as_ref().to_owned(), key.as_ref().to_owned())),
+                Some(entry) if entry.is_expired() => {
+                    expired_keys.push((ns.as_ref().to_owned(), key.as_ref().to_owned()))
+                }
                 Some(_) => count += 1,
             }
         }
@@ -5350,7 +5877,11 @@ async fn cmd_type(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static, 
     let (ns, key) = parse_ns_key(&args[1]);
     let (resp, expired) = {
         let db = store.read_shard(&ns, &key);
-        match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+        match db
+            .entries
+            .get::<str>(ns.as_ref())
+            .and_then(|m| m.get::<str>(key.as_ref()))
+        {
             None => (std::borrow::Cow::Borrowed(b"+none\r\n" as &[u8]), false),
             Some(entry) if entry.is_expired() => {
                 (std::borrow::Cow::Borrowed(b"+none\r\n" as &[u8]), true)
@@ -5374,7 +5905,11 @@ async fn cmd_ttl(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static, [
     let (ns, key) = parse_ns_key(&args[1]);
     let (resp, expired) = {
         let db = store.read_shard(&ns, &key);
-        match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+        match db
+            .entries
+            .get::<str>(ns.as_ref())
+            .and_then(|m| m.get::<str>(key.as_ref()))
+        {
             None => (resp_int(-2), false),
             Some(entry) if entry.is_expired() => (resp_int(-2), true),
             Some(entry) => (resp_int(entry.time_to_expiry_secs()), false),
@@ -5393,7 +5928,11 @@ async fn cmd_pttl(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static, 
     let (ns, key) = parse_ns_key(&args[1]);
     let (resp, expired) = {
         let db = store.read_shard(&ns, &key);
-        match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+        match db
+            .entries
+            .get::<str>(ns.as_ref())
+            .and_then(|m| m.get::<str>(key.as_ref()))
+        {
             None => (resp_int(-2), false),
             Some(entry) if entry.is_expired() => (resp_int(-2), true),
             Some(entry) => (resp_int(entry.time_to_expiry_ms()), false),
@@ -5431,7 +5970,11 @@ async fn cmd_expire(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static
         db.delete(&ns, &key);
         return resp_int(0);
     }
-    let entry = match db.entries.get_mut::<str>(ns.as_ref()).and_then(|m| m.get_mut::<str>(key.as_ref())) {
+    let entry = match db
+        .entries
+        .get_mut::<str>(ns.as_ref())
+        .and_then(|m| m.get_mut::<str>(key.as_ref()))
+    {
         None => return resp_int(0),
         Some(e) => e,
     };
@@ -5493,7 +6036,11 @@ async fn cmd_expireat(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'stat
         db.delete(&ns, &key);
         return resp_int(0);
     }
-    let entry = match db.entries.get_mut::<str>(ns.as_ref()).and_then(|m| m.get_mut::<str>(key.as_ref())) {
+    let entry = match db
+        .entries
+        .get_mut::<str>(ns.as_ref())
+        .and_then(|m| m.get_mut::<str>(key.as_ref()))
+    {
         None => return resp_int(0),
         Some(e) => e,
     };
@@ -5549,7 +6096,11 @@ async fn cmd_pexpire(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'stati
         db.delete(&ns, &key);
         return resp_int(0);
     }
-    let entry = match db.entries.get_mut::<str>(ns.as_ref()).and_then(|m| m.get_mut::<str>(key.as_ref())) {
+    let entry = match db
+        .entries
+        .get_mut::<str>(ns.as_ref())
+        .and_then(|m| m.get_mut::<str>(key.as_ref()))
+    {
         None => return resp_int(0),
         Some(e) => e,
     };
@@ -5609,7 +6160,11 @@ async fn cmd_pexpireat(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'sta
         db.delete(&ns, &key);
         return resp_int(0);
     }
-    let entry = match db.entries.get_mut::<str>(ns.as_ref()).and_then(|m| m.get_mut::<str>(key.as_ref())) {
+    let entry = match db
+        .entries
+        .get_mut::<str>(ns.as_ref())
+        .and_then(|m| m.get_mut::<str>(key.as_ref()))
+    {
         None => return resp_int(0),
         Some(e) => e,
     };
@@ -5652,7 +6207,11 @@ async fn cmd_persist(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'stati
         db.delete(&ns, &key);
         return resp_int(0);
     }
-    match db.entries.get_mut::<str>(ns.as_ref()).and_then(|m| m.get_mut::<str>(key.as_ref())) {
+    match db
+        .entries
+        .get_mut::<str>(ns.as_ref())
+        .and_then(|m| m.get_mut::<str>(key.as_ref()))
+    {
         None => resp_int(0),
         Some(entry) => {
             if entry.expiry.is_none() {
@@ -5680,7 +6239,11 @@ async fn cmd_expiretime(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'st
         db.delete(&ns, &key);
         return resp_int(-2);
     }
-    match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+    match db
+        .entries
+        .get::<str>(ns.as_ref())
+        .and_then(|m| m.get::<str>(key.as_ref()))
+    {
         None => resp_int(-2),
         Some(entry) => match entry.expiry {
             None => resp_int(-1),
@@ -5721,7 +6284,11 @@ async fn cmd_pexpiretime(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'s
         db.delete(&ns, &key);
         return resp_int(-2);
     }
-    match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+    match db
+        .entries
+        .get::<str>(ns.as_ref())
+        .and_then(|m| m.get::<str>(key.as_ref()))
+    {
         None => resp_int(-2),
         Some(entry) => match entry.expiry {
             None => resp_int(-1),
@@ -5970,7 +6537,11 @@ pub(crate) async fn cmd_touch(args: &[Vec<u8>], store: &Store) -> std::borrow::C
         for raw_key in &args[1..] {
             let (ns, key) = parse_ns_key(raw_key);
             let db = &guards[store.shard_index(&ns, &key)];
-            match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+            match db
+                .entries
+                .get::<str>(ns.as_ref())
+                .and_then(|m| m.get::<str>(key.as_ref()))
+            {
                 None => {}
                 Some(entry) if entry.is_expired() => {
                     expired.push((ns.into_owned(), key.into_owned()));
@@ -6014,7 +6585,11 @@ async fn cmd_copy(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static, 
             return resp_int(0);
         }
 
-        let src_value = match src_db.entries.get::<str>(src_ns.as_ref()).and_then(|m| m.get::<str>(src_key.as_ref())) {
+        let src_value = match src_db
+            .entries
+            .get::<str>(src_ns.as_ref())
+            .and_then(|m| m.get::<str>(src_key.as_ref()))
+        {
             None => return resp_int(0),
             Some(e) => e.value.clone(),
         };
@@ -6076,7 +6651,11 @@ async fn cmd_object(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static
             }
             let (ns, key) = parse_ns_key(&args[2]);
             let db = store.read_shard(&ns, &key);
-            match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+            match db
+                .entries
+                .get::<str>(ns.as_ref())
+                .and_then(|m| m.get::<str>(key.as_ref()))
+            {
                 None => resp_null(),
                 Some(entry) => {
                     let enc = match &*entry.value {
@@ -6097,11 +6676,16 @@ async fn cmd_object(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static
             }
             let (ns, key) = parse_ns_key(&args[2]);
             let db = store.read_shard(&ns, &key);
-            match db.entries.get::<str>(ns.as_ref()).and_then(|m| m.get::<str>(key.as_ref())) {
+            match db
+                .entries
+                .get::<str>(ns.as_ref())
+                .and_then(|m| m.get::<str>(key.as_ref()))
+            {
                 None => resp_null(),
-                Some(entry) => {
-                    resp_int(i64::try_from(entry.hits.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(i64::MAX))
-                }
+                Some(entry) => resp_int(
+                    i64::try_from(entry.hits.load(std::sync::atomic::Ordering::Relaxed))
+                        .unwrap_or(i64::MAX),
+                ),
             }
         }
         "HELP" => {
@@ -6126,7 +6710,11 @@ async fn cmd_unlink(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static
 // SERVER COMMANDS
 // ═══════════════════════════════════════════════════════════════════════════════
 
-async fn cmd_hello(args: &[Vec<u8>], _store: &Store, conn: &mut ConnState) -> std::borrow::Cow<'static, [u8]> {
+async fn cmd_hello(
+    args: &[Vec<u8>],
+    _store: &Store,
+    conn: &mut ConnState,
+) -> std::borrow::Cow<'static, [u8]> {
     let version: u8 = if args.len() >= 2 {
         match std::str::from_utf8(&args[1])
             .ok()
@@ -6219,7 +6807,11 @@ async fn cmd_flushall(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'stat
     resp_ok()
 }
 
-async fn cmd_info(_args: &[Vec<u8>], store: &Store, conn: &ConnState) -> std::borrow::Cow<'static, [u8]> {
+async fn cmd_info(
+    _args: &[Vec<u8>],
+    store: &Store,
+    conn: &ConnState,
+) -> std::borrow::Cow<'static, [u8]> {
     let used = store.used_bytes();
     let total_keys = store.total_keys();
     let namespaces = {
@@ -6275,7 +6867,11 @@ async fn cmd_command(args: &[Vec<u8>], _store: &Store) -> std::borrow::Cow<'stat
     }
 }
 
-async fn cmd_client(args: &[Vec<u8>], _store: &Store, conn: &mut ConnState) -> std::borrow::Cow<'static, [u8]> {
+async fn cmd_client(
+    args: &[Vec<u8>],
+    _store: &Store,
+    conn: &mut ConnState,
+) -> std::borrow::Cow<'static, [u8]> {
     if args.len() < 2 {
         return wrong_args(&args[0]);
     }
@@ -6409,7 +7005,9 @@ async fn cmd_exec(
     let watched = std::mem::take(&mut conn.watched);
 
     if ms.error {
-        return std::borrow::Cow::Borrowed(b"-EXECABORT Transaction discarded because of previous errors.\r\n");
+        return std::borrow::Cow::Borrowed(
+            b"-EXECABORT Transaction discarded because of previous errors.\r\n",
+        );
     }
 
     // Check watched keys for dirty writes.
@@ -6448,7 +7046,8 @@ async fn cmd_watch(
     for raw_key in &args[1..] {
         let (ns, key) = parse_ns_key(raw_key);
         let ver = store.key_version(&ns, &key);
-        conn.watched.insert((ns.into_owned(), key.into_owned()), ver);
+        conn.watched
+            .insert((ns.into_owned(), key.into_owned()), ver);
     }
     resp_ok()
 }
@@ -6516,7 +7115,10 @@ async fn cmd_unsubscribe(
     let channels: Vec<String> = if args.len() < 2 {
         conn.subscribed_channels.iter().cloned().collect()
     } else {
-        args[1..].iter().map(|b| String::from_utf8_lossy(b).into_owned()).collect()
+        args[1..]
+            .iter()
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .collect()
     };
     {
         let mut hub_guard = hub.write().await;
@@ -6572,7 +7174,10 @@ async fn cmd_punsubscribe(
     let patterns: Vec<String> = if args.len() < 2 {
         conn.subscribed_patterns.iter().cloned().collect()
     } else {
-        args[1..].iter().map(|b| String::from_utf8_lossy(b).into_owned()).collect()
+        args[1..]
+            .iter()
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .collect()
     };
     {
         let mut hub_guard = hub.write().await;
@@ -6594,10 +7199,7 @@ async fn cmd_punsubscribe(
     std::borrow::Cow::Owned(buf)
 }
 
-async fn cmd_publish(
-    args: &[Vec<u8>],
-    hub: &PubSubHub,
-) -> std::borrow::Cow<'static, [u8]> {
+async fn cmd_publish(args: &[Vec<u8>], hub: &PubSubHub) -> std::borrow::Cow<'static, [u8]> {
     if args.len() != 3 {
         return wrong_args(&args[0]);
     }
@@ -6611,9 +7213,11 @@ async fn cmd_publish(
 pub(crate) fn encode_pubsub_message(msg: &PubSubMessage, _resp_version: u8) -> Vec<u8> {
     let cap = match msg {
         PubSubMessage::Message { channel, data } => 32 + channel.len() + data.len(),
-        PubSubMessage::PMessage { pattern, channel, data } => {
-            48 + pattern.len() + channel.len() + data.len()
-        }
+        PubSubMessage::PMessage {
+            pattern,
+            channel,
+            data,
+        } => 48 + pattern.len() + channel.len() + data.len(),
     };
     let mut buf = Vec::with_capacity(cap);
     match msg {
@@ -6623,7 +7227,11 @@ pub(crate) fn encode_pubsub_message(msg: &PubSubMessage, _resp_version: u8) -> V
             append_bulk(&mut buf, channel.as_bytes());
             append_bulk(&mut buf, data);
         }
-        PubSubMessage::PMessage { pattern, channel, data } => {
+        PubSubMessage::PMessage {
+            pattern,
+            channel,
+            data,
+        } => {
             append_array_header(&mut buf, 4);
             append_bulk(&mut buf, b"pmessage");
             append_bulk(&mut buf, pattern.as_bytes());
@@ -6856,7 +7464,11 @@ pub(crate) async fn dispatch(
         b"XADD" => cmd_xadd(args, store).await,
 
         _ => std::borrow::Cow::Owned(
-            format!("-ERR unknown command {}\r\n", String::from_utf8_lossy(&args[0])).into_bytes(),
+            format!(
+                "-ERR unknown command {}\r\n",
+                String::from_utf8_lossy(&args[0])
+            )
+            .into_bytes(),
         ),
     };
     (resp, false)
@@ -7107,7 +7719,10 @@ mod tests {
     #[tokio::test]
     async fn del_missing_key_returns_0() {
         let store = make_store();
-        assert_eq!(&*(cmd_del(&args(&["DEL", "nope"]), &store).await), b":0\r\n");
+        assert_eq!(
+            &*(cmd_del(&args(&["DEL", "nope"]), &store).await),
+            b":0\r\n"
+        );
     }
 
     #[tokio::test]
@@ -7134,7 +7749,10 @@ mod tests {
     #[tokio::test]
     async fn ttl_missing_key_returns_minus2() {
         let store = make_store();
-        assert_eq!(&*(cmd_ttl(&args(&["TTL", "nope"]), &store).await), b":-2\r\n");
+        assert_eq!(
+            &*(cmd_ttl(&args(&["TTL", "nope"]), &store).await),
+            b":-2\r\n"
+        );
     }
 
     #[tokio::test]
@@ -7374,10 +7992,22 @@ mod tests {
             &*(cmd_type(&args(&["TYPE", "s"]), &store).await),
             b"+string\r\n"
         );
-        assert_eq!(&*(cmd_type(&args(&["TYPE", "l"]), &store).await), b"+list\r\n");
-        assert_eq!(&*(cmd_type(&args(&["TYPE", "h"]), &store).await), b"+hash\r\n");
-        assert_eq!(&*(cmd_type(&args(&["TYPE", "st"]), &store).await), b"+set\r\n");
-        assert_eq!(&*(cmd_type(&args(&["TYPE", "z"]), &store).await), b"+zset\r\n");
+        assert_eq!(
+            &*(cmd_type(&args(&["TYPE", "l"]), &store).await),
+            b"+list\r\n"
+        );
+        assert_eq!(
+            &*(cmd_type(&args(&["TYPE", "h"]), &store).await),
+            b"+hash\r\n"
+        );
+        assert_eq!(
+            &*(cmd_type(&args(&["TYPE", "st"]), &store).await),
+            b"+set\r\n"
+        );
+        assert_eq!(
+            &*(cmd_type(&args(&["TYPE", "z"]), &store).await),
+            b"+zset\r\n"
+        );
         assert_eq!(
             &*(cmd_type(&args(&["TYPE", "missing"]), &store).await),
             b"+none\r\n"
@@ -7465,7 +8095,10 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(60)).await;
 
-        assert_eq!(&*(cmd_get(&args(&["GET", "k"]), &store).await), b"$1\r\nv\r\n");
+        assert_eq!(
+            &*(cmd_get(&args(&["GET", "k"]), &store).await),
+            b"$1\r\nv\r\n"
+        );
     }
 
     #[tokio::test]
@@ -7479,7 +8112,10 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(50)).await;
 
-        assert_eq!(&*(cmd_get(&args(&["GET", "k"]), &store).await), b"$1\r\nv\r\n");
+        assert_eq!(
+            &*(cmd_get(&args(&["GET", "k"]), &store).await),
+            b"$1\r\nv\r\n"
+        );
     }
 
     // ── Namespace tests ───────────────────────────────────────────────────────
@@ -7505,7 +8141,10 @@ mod tests {
         cmd_set(&args(&["SET", "ns1/k", "v1"]), &store).await;
         cmd_set(&args(&["SET", "ns2/k", "v2"]), &store).await;
         cmd_del(&args(&["DEL", "ns1/k"]), &store).await;
-        assert_eq!(&*(cmd_get(&args(&["GET", "ns1/k"]), &store).await), b"$-1\r\n");
+        assert_eq!(
+            &*(cmd_get(&args(&["GET", "ns1/k"]), &store).await),
+            b"$-1\r\n"
+        );
         assert_eq!(
             &*(cmd_get(&args(&["GET", "ns2/k"]), &store).await),
             b"$2\r\nv2\r\n"
@@ -7551,7 +8190,10 @@ mod tests {
         let secs = parse_int_resp(&cmd_ttl(&args(&["TTL", "ns1/k"]), &store).await);
         assert!(secs > 0, "ns1/k should have TTL");
         // ns2/k has no expiry -> -1
-        assert_eq!(&*(cmd_ttl(&args(&["TTL", "ns2/k"]), &store).await), b":-1\r\n");
+        assert_eq!(
+            &*(cmd_ttl(&args(&["TTL", "ns2/k"]), &store).await),
+            b":-1\r\n"
+        );
     }
 
     #[tokio::test]
@@ -7664,7 +8306,10 @@ mod tests {
     async fn keys_no_match_returns_empty_array() {
         let store = make_store();
         cmd_set(&args(&["SET", "foo", "1"]), &store).await;
-        assert_eq!(&*(cmd_keys(&args(&["KEYS", "z*"]), &store).await), b"*0\r\n");
+        assert_eq!(
+            &*(cmd_keys(&args(&["KEYS", "z*"]), &store).await),
+            b"*0\r\n"
+        );
     }
 
     // Degenerate glob pattern that was exponential in the recursive implementation.
@@ -7790,12 +8435,7 @@ mod tests {
     async fn get_on_missing_key_does_not_mark() {
         let store = make_ear_store();
         cmd_get(&args(&["GET", "session/missing"]), &store).await;
-        assert!(
-            store
-                .read_all()
-                .iter()
-                .all(|db| db.ear_pending.is_empty())
-        );
+        assert!(store.read_all().iter().all(|db| db.ear_pending.is_empty()));
     }
 
     #[tokio::test]
@@ -7803,7 +8443,9 @@ mod tests {
         let store = make_ear_store();
         cmd_set(&args(&["SET", "session/token", "abc"]), &store).await;
         // Mark the key for EAR eviction.
-        store.write_shard("session", "token").mark_ear("session", "token");
+        store
+            .write_shard("session", "token")
+            .mark_ear("session", "token");
         // Simulate a single sweep cycle.
         let pending: Vec<(String, String)> = store
             .read_all()
@@ -7837,7 +8479,9 @@ mod tests {
         let store = make_ear_store();
         cmd_set(&args(&["SET", "session/token", "abc"]), &store).await;
         // Mark for eviction.
-        store.write_shard("session", "token").mark_ear("session", "token");
+        store
+            .write_shard("session", "token")
+            .mark_ear("session", "token");
         assert!(
             store
                 .read_shard("session", "token")
@@ -8052,7 +8696,13 @@ mod tests {
         let store = make_store();
         let hub = make_hub();
         let mut conn = make_conn();
-        let (r, _) = dispatch(&args(&["PUBLISH", "chan", "hello"]), &store, &mut conn, &hub).await;
+        let (r, _) = dispatch(
+            &args(&["PUBLISH", "chan", "hello"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
         assert_eq!(&*r, b":0\r\n");
     }
 
@@ -8083,8 +8733,13 @@ mod tests {
 
         dispatch(&args(&["SUBSCRIBE", "events"]), &store, &mut sub_conn, &hub).await;
 
-        let (r, _) =
-            dispatch(&args(&["PUBLISH", "events", "ping"]), &store, &mut pub_conn, &hub).await;
+        let (r, _) = dispatch(
+            &args(&["PUBLISH", "events", "ping"]),
+            &store,
+            &mut pub_conn,
+            &hub,
+        )
+        .await;
         assert_eq!(&*r, b":1\r\n"); // 1 subscriber received it
 
         let msg = sub_rx.try_recv().expect("message should be in channel");
@@ -8108,7 +8763,13 @@ mod tests {
 
         let mut pub_conn = make_conn();
 
-        dispatch(&args(&["PSUBSCRIBE", "news.*"]), &store, &mut sub_conn, &hub).await;
+        dispatch(
+            &args(&["PSUBSCRIBE", "news.*"]),
+            &store,
+            &mut sub_conn,
+            &hub,
+        )
+        .await;
         assert!(sub_conn.subscribed_patterns.contains("news.*"));
 
         dispatch(
@@ -8121,7 +8782,11 @@ mod tests {
 
         let msg = sub_rx.try_recv().expect("pmessage should be in channel");
         match msg {
-            PubSubMessage::PMessage { pattern, channel, data } => {
+            PubSubMessage::PMessage {
+                pattern,
+                channel,
+                data,
+            } => {
                 assert_eq!(pattern, "news.*");
                 assert_eq!(channel, "news.sports");
                 assert_eq!(&data[..], b"goal");
@@ -8145,7 +8810,11 @@ mod tests {
     #[tokio::test]
     async fn hdel_returns_count_of_deleted_fields() {
         let store = make_store();
-        cmd_hset(&args(&["HSET", "h", "f1", "v1", "f2", "v2", "f3", "v3"]), &store).await;
+        cmd_hset(
+            &args(&["HSET", "h", "f1", "v1", "f2", "v2", "f3", "v3"]),
+            &store,
+        )
+        .await;
         // delete two existing fields and one missing — should return 2
         let resp = cmd_hdel(&args(&["HDEL", "h", "f1", "f3", "nope"]), &store).await;
         assert_eq!(parse_int_resp(&resp), 2);
@@ -8188,7 +8857,11 @@ mod tests {
     #[tokio::test]
     async fn hkeys_returns_all_field_names() {
         let store = make_store();
-        cmd_hset(&args(&["HSET", "h", "alpha", "1", "beta", "2", "gamma", "3"]), &store).await;
+        cmd_hset(
+            &args(&["HSET", "h", "alpha", "1", "beta", "2", "gamma", "3"]),
+            &store,
+        )
+        .await;
         let resp = cmd_hkeys(&args(&["HKEYS", "h"]), &store).await;
         let keys = parse_keys_resp(&resp);
         assert_eq!(keys, vec!["alpha", "beta", "gamma"]);
@@ -8247,7 +8920,10 @@ mod tests {
         assert!(resp.starts_with(b"*3\r\n"));
         let s = std::str::from_utf8(&resp).unwrap();
         assert!(s.contains("val1"));
-        assert!(s.contains("$-1\r\n"), "expected null bulk string for missing field");
+        assert!(
+            s.contains("$-1\r\n"),
+            "expected null bulk string for missing field"
+        );
         assert!(s.contains("val2"));
     }
 
@@ -8296,7 +8972,11 @@ mod tests {
             .nth(1)
             .unwrap_or_else(|| {
                 // resp_bulk format: $N\r\nDATA\r\n — extract DATA portion
-                std::str::from_utf8(&resp).unwrap().split("\r\n").nth(1).unwrap()
+                std::str::from_utf8(&resp)
+                    .unwrap()
+                    .split("\r\n")
+                    .nth(1)
+                    .unwrap()
             })
             .parse()
             .unwrap_or_else(|_| {
@@ -8393,8 +9073,7 @@ mod tests {
         cmd_set(&args(&["SET", "k", "v"]), &store).await;
         // Confirm no TTL initially.
         assert_eq!(&*(cmd_ttl(&args(&["TTL", "k"]), &store).await), b":-1\r\n");
-        let (resp, _) =
-            dispatch(&args(&["GETEX", "k", "EX", "60"]), &store, &mut conn, &hub).await;
+        let (resp, _) = dispatch(&args(&["GETEX", "k", "EX", "60"]), &store, &mut conn, &hub).await;
         assert_eq!(&*resp, b"$1\r\nv\r\n");
         let ttl = parse_int_resp(&cmd_ttl(&args(&["TTL", "k"]), &store).await);
         assert!(ttl > 50 && ttl <= 60, "expected TTL ~60, got {ttl}");
@@ -8406,8 +9085,7 @@ mod tests {
         let mut conn = make_conn();
         let hub = make_hub();
         cmd_set(&args(&["SET", "k", "v", "EX", "100"]), &store).await;
-        let (resp, _) =
-            dispatch(&args(&["GETEX", "k", "PERSIST"]), &store, &mut conn, &hub).await;
+        let (resp, _) = dispatch(&args(&["GETEX", "k", "PERSIST"]), &store, &mut conn, &hub).await;
         assert_eq!(&*resp, b"$1\r\nv\r\n");
         assert_eq!(&*(cmd_ttl(&args(&["TTL", "k"]), &store).await), b":-1\r\n");
     }
@@ -8461,15 +9139,23 @@ mod tests {
         let store = make_store();
         let mut conn = make_conn();
         let hub = make_hub();
-        let (resp, _) =
-            dispatch(&args(&["INCRBYFLOAT", "f", "3.14"]), &store, &mut conn, &hub).await;
+        let (resp, _) = dispatch(
+            &args(&["INCRBYFLOAT", "f", "3.14"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
         // Response is a bulk string containing the new value.
         assert!(
             resp.starts_with(b"$"),
             "expected bulk string, got {:?}",
             std::str::from_utf8(&resp)
         );
-        assert!(resp.windows(4).any(|w| w == b"3.14"), "expected 3.14 in response");
+        assert!(
+            resp.windows(4).any(|w| w == b"3.14"),
+            "expected 3.14 in response"
+        );
     }
 
     #[tokio::test]
@@ -8500,8 +9186,13 @@ mod tests {
         let mut conn = make_conn();
         let hub = make_hub();
         cmd_set(&args(&["SET", "k", "Hello World"]), &store).await;
-        let (resp, _) =
-            dispatch(&args(&["SETRANGE", "k", "6", "Redis"]), &store, &mut conn, &hub).await;
+        let (resp, _) = dispatch(
+            &args(&["SETRANGE", "k", "6", "Redis"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
         assert_eq!(parse_int_resp(&resp), 11);
         assert_eq!(
             &*(cmd_get(&args(&["GET", "k"]), &store).await),
@@ -8515,8 +9206,13 @@ mod tests {
         let mut conn = make_conn();
         let hub = make_hub();
         // Key does not exist; writing "hi" at offset 5 should produce 7 bytes total.
-        let (resp, _) =
-            dispatch(&args(&["SETRANGE", "k", "5", "hi"]), &store, &mut conn, &hub).await;
+        let (resp, _) = dispatch(
+            &args(&["SETRANGE", "k", "5", "hi"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
         assert_eq!(parse_int_resp(&resp), 7);
         let got = cmd_get(&args(&["GET", "k"]), &store).await;
         // Encoded as $7\r\n<5 zero bytes>hi\r\n
@@ -8545,8 +9241,13 @@ mod tests {
         let hub = make_hub();
         cmd_set(&args(&["SET", "k", "Hello"]), &store).await;
         // -3 to -1 = last three characters = "llo"
-        let (resp, _) =
-            dispatch(&args(&["GETRANGE", "k", "-3", "-1"]), &store, &mut conn, &hub).await;
+        let (resp, _) = dispatch(
+            &args(&["GETRANGE", "k", "-3", "-1"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
         assert_eq!(&*resp, b"$3\r\nllo\r\n");
     }
 
@@ -8604,8 +9305,20 @@ mod tests {
         let store = make_store();
         let mut conn = make_conn();
         let hub = make_hub();
-        dispatch(&args(&["ZADD", "zs", "1", "a", "2", "b", "3", "c"]), &store, &mut conn, &hub).await;
-        let resp = dispatch(&args(&["ZREM", "zs", "a", "c", "missing"]), &store, &mut conn, &hub).await;
+        dispatch(
+            &args(&["ZADD", "zs", "1", "a", "2", "b", "3", "c"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
+        let resp = dispatch(
+            &args(&["ZREM", "zs", "a", "c", "missing"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
         // removes "a" and "c"; "missing" is a no-op => count 2
         assert_eq!(parse_int_resp(&resp.0), 2);
         // confirm "b" is still present and cardinality is 1
@@ -8620,7 +9333,13 @@ mod tests {
         let store = make_store();
         let mut conn = make_conn();
         let hub = make_hub();
-        dispatch(&args(&["ZADD", "zs", "1", "a", "2", "b", "3", "c"]), &store, &mut conn, &hub).await;
+        dispatch(
+            &args(&["ZADD", "zs", "1", "a", "2", "b", "3", "c"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
         let resp = dispatch(&args(&["ZCARD", "zs"]), &store, &mut conn, &hub).await;
         assert_eq!(parse_int_resp(&resp.0), 3);
     }
@@ -8632,7 +9351,13 @@ mod tests {
         let store = make_store();
         let mut conn = make_conn();
         let hub = make_hub();
-        dispatch(&args(&["ZADD", "zs", "1", "a", "2", "b", "3", "c"]), &store, &mut conn, &hub).await;
+        dispatch(
+            &args(&["ZADD", "zs", "1", "a", "2", "b", "3", "c"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
         // inclusive range 1..=2 => "a" and "b"
         let resp = dispatch(&args(&["ZCOUNT", "zs", "1", "2"]), &store, &mut conn, &hub).await;
         assert_eq!(parse_int_resp(&resp.0), 2);
@@ -8640,7 +9365,13 @@ mod tests {
         let resp2 = dispatch(&args(&["ZCOUNT", "zs", "(1", "3"]), &store, &mut conn, &hub).await;
         assert_eq!(parse_int_resp(&resp2.0), 2);
         // -inf to +inf => all 3
-        let resp3 = dispatch(&args(&["ZCOUNT", "zs", "-inf", "+inf"]), &store, &mut conn, &hub).await;
+        let resp3 = dispatch(
+            &args(&["ZCOUNT", "zs", "-inf", "+inf"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
         assert_eq!(parse_int_resp(&resp3.0), 3);
     }
 
@@ -8651,10 +9382,20 @@ mod tests {
         let store = make_store();
         let mut conn = make_conn();
         let hub = make_hub();
-        dispatch(&args(&["ZADD", "zs", "1", "a", "2", "b", "3", "c"]), &store, &mut conn, &hub).await;
+        dispatch(
+            &args(&["ZADD", "zs", "1", "a", "2", "b", "3", "c"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
         let resp = dispatch(&args(&["ZINCRBY", "zs", "2", "b"]), &store, &mut conn, &hub).await;
         // "b" had score 2, +2 => 4; returned as bulk string
-        assert!(resp.0.starts_with(b"$"), "expected bulk string, got {:?}", std::str::from_utf8(&resp.0));
+        assert!(
+            resp.0.starts_with(b"$"),
+            "expected bulk string, got {:?}",
+            std::str::from_utf8(&resp.0)
+        );
         let s = std::str::from_utf8(&resp.0).unwrap();
         let score_str = s.split("\r\n").nth(1).unwrap();
         let score: f64 = score_str.parse().unwrap();
@@ -8668,15 +9409,51 @@ mod tests {
         let store = make_store();
         let mut conn = make_conn();
         let hub = make_hub();
-        dispatch(&args(&["ZADD", "zs", "1", "a", "2", "b", "3", "c"]), &store, &mut conn, &hub).await;
-        let resp = dispatch(&args(&["ZRANGEBYSCORE", "zs", "1", "2"]), &store, &mut conn, &hub).await;
+        dispatch(
+            &args(&["ZADD", "zs", "1", "a", "2", "b", "3", "c"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
+        let resp = dispatch(
+            &args(&["ZRANGEBYSCORE", "zs", "1", "2"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
         // expect array ["a", "b"]
-        assert!(resp.0.starts_with(b"*2\r\n"), "expected *2 array, got {:?}", std::str::from_utf8(&resp.0));
-        assert!(resp.0.windows(b"$1\r\na\r\n".len()).any(|w| w == b"$1\r\na\r\n"), "missing 'a'");
-        assert!(resp.0.windows(b"$1\r\nb\r\n".len()).any(|w| w == b"$1\r\nb\r\n"), "missing 'b'");
+        assert!(
+            resp.0.starts_with(b"*2\r\n"),
+            "expected *2 array, got {:?}",
+            std::str::from_utf8(&resp.0)
+        );
+        assert!(
+            resp.0
+                .windows(b"$1\r\na\r\n".len())
+                .any(|w| w == b"$1\r\na\r\n"),
+            "missing 'a'"
+        );
+        assert!(
+            resp.0
+                .windows(b"$1\r\nb\r\n".len())
+                .any(|w| w == b"$1\r\nb\r\n"),
+            "missing 'b'"
+        );
         // WITHSCORES variant: 3 members x 2 entries each = 6 elements
-        let resp2 = dispatch(&args(&["ZRANGEBYSCORE", "zs", "-inf", "+inf", "WITHSCORES"]), &store, &mut conn, &hub).await;
-        assert!(resp2.0.starts_with(b"*6\r\n"), "expected *6 with scores, got {:?}", std::str::from_utf8(&resp2.0));
+        let resp2 = dispatch(
+            &args(&["ZRANGEBYSCORE", "zs", "-inf", "+inf", "WITHSCORES"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
+        assert!(
+            resp2.0.starts_with(b"*6\r\n"),
+            "expected *6 with scores, got {:?}",
+            std::str::from_utf8(&resp2.0)
+        );
     }
 
     // ── ZREVRANGEBYSCORE ─────────────────────────────────────────────────────
@@ -8686,11 +9463,27 @@ mod tests {
         let store = make_store();
         let mut conn = make_conn();
         let hub = make_hub();
-        dispatch(&args(&["ZADD", "zs", "1", "a", "2", "b", "3", "c"]), &store, &mut conn, &hub).await;
+        dispatch(
+            &args(&["ZADD", "zs", "1", "a", "2", "b", "3", "c"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
         // ZREVRANGEBYSCORE key max min
-        let resp = dispatch(&args(&["ZREVRANGEBYSCORE", "zs", "3", "1"]), &store, &mut conn, &hub).await;
+        let resp = dispatch(
+            &args(&["ZREVRANGEBYSCORE", "zs", "3", "1"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
         // expect *3 array; verify "c" appears before "a" in raw bytes
-        assert!(resp.0.starts_with(b"*3\r\n"), "expected *3 array, got {:?}", std::str::from_utf8(&resp.0));
+        assert!(
+            resp.0.starts_with(b"*3\r\n"),
+            "expected *3 array, got {:?}",
+            std::str::from_utf8(&resp.0)
+        );
         let raw = std::str::from_utf8(&resp.0).unwrap();
         let pos_c = raw.find("\r\nc\r\n").unwrap_or(usize::MAX);
         let pos_a = raw.find("\r\na\r\n").unwrap_or(usize::MAX);
@@ -8704,9 +9497,21 @@ mod tests {
         let store = make_store();
         let mut conn = make_conn();
         let hub = make_hub();
-        dispatch(&args(&["ZADD", "zs", "1", "a", "2", "b", "3", "c"]), &store, &mut conn, &hub).await;
+        dispatch(
+            &args(&["ZADD", "zs", "1", "a", "2", "b", "3", "c"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
         // ZREVRANGE key 0 -1 => all members, highest score first
-        let resp = dispatch(&args(&["ZREVRANGE", "zs", "0", "-1"]), &store, &mut conn, &hub).await;
+        let resp = dispatch(
+            &args(&["ZREVRANGE", "zs", "0", "-1"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
         assert!(resp.0.starts_with(b"*3\r\n"), "expected *3 array");
         let raw = std::str::from_utf8(&resp.0).unwrap();
         let pos_c = raw.find("\r\nc\r\n").unwrap_or(usize::MAX);
@@ -8721,7 +9526,13 @@ mod tests {
         let store = make_store();
         let mut conn = make_conn();
         let hub = make_hub();
-        dispatch(&args(&["ZADD", "zs", "1", "a", "2", "b", "3", "c"]), &store, &mut conn, &hub).await;
+        dispatch(
+            &args(&["ZADD", "zs", "1", "a", "2", "b", "3", "c"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
         // "a" has score 1 => rank 0 (lowest)
         let resp = dispatch(&args(&["ZRANK", "zs", "a"]), &store, &mut conn, &hub).await;
         assert_eq!(parse_int_resp(&resp.0), 0);
@@ -8740,7 +9551,13 @@ mod tests {
         let store = make_store();
         let mut conn = make_conn();
         let hub = make_hub();
-        dispatch(&args(&["ZADD", "zs", "1", "a", "2", "b", "3", "c"]), &store, &mut conn, &hub).await;
+        dispatch(
+            &args(&["ZADD", "zs", "1", "a", "2", "b", "3", "c"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
         // "c" has score 3 => revrank 0 (highest score = rank 0 in reverse)
         let resp = dispatch(&args(&["ZREVRANK", "zs", "c"]), &store, &mut conn, &hub).await;
         assert_eq!(parse_int_resp(&resp.0), 0);
@@ -8748,7 +9565,13 @@ mod tests {
         let resp2 = dispatch(&args(&["ZREVRANK", "zs", "a"]), &store, &mut conn, &hub).await;
         assert_eq!(parse_int_resp(&resp2.0), 2);
         // missing member => null
-        let resp3 = dispatch(&args(&["ZREVRANK", "zs", "missing"]), &store, &mut conn, &hub).await;
+        let resp3 = dispatch(
+            &args(&["ZREVRANK", "zs", "missing"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
         assert_eq!(&*resp3.0, b"$-1\r\n");
     }
 
@@ -8759,7 +9582,13 @@ mod tests {
         let store = make_store();
         let mut conn = make_conn();
         let hub = make_hub();
-        dispatch(&args(&["ZADD", "zs", "1", "a", "2", "b", "3", "c"]), &store, &mut conn, &hub).await;
+        dispatch(
+            &args(&["ZADD", "zs", "1", "a", "2", "b", "3", "c"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
         let resp = dispatch(&args(&["ZSCORE", "zs", "b"]), &store, &mut conn, &hub).await;
         // score 2 => bulk string "2"
         assert_eq!(&*resp.0, b"$1\r\n2\r\n");
@@ -8775,13 +9604,42 @@ mod tests {
         let store = make_store();
         let mut conn = make_conn();
         let hub = make_hub();
-        dispatch(&args(&["ZADD", "zs", "1", "a", "2", "b", "3", "c"]), &store, &mut conn, &hub).await;
-        let resp = dispatch(&args(&["ZMSCORE", "zs", "a", "missing", "c"]), &store, &mut conn, &hub).await;
+        dispatch(
+            &args(&["ZADD", "zs", "1", "a", "2", "b", "3", "c"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
+        let resp = dispatch(
+            &args(&["ZMSCORE", "zs", "a", "missing", "c"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
         // expect *3 array: "1", null, "3"
-        assert!(resp.0.starts_with(b"*3\r\n"), "expected *3 array, got {:?}", std::str::from_utf8(&resp.0));
-        assert!(resp.0.windows(b"$1\r\n1\r\n".len()).any(|w| w == b"$1\r\n1\r\n"), "missing score for 'a'");
-        assert!(resp.0.windows(b"$-1\r\n".len()).any(|w| w == b"$-1\r\n"), "missing null for missing member");
-        assert!(resp.0.windows(b"$1\r\n3\r\n".len()).any(|w| w == b"$1\r\n3\r\n"), "missing score for 'c'");
+        assert!(
+            resp.0.starts_with(b"*3\r\n"),
+            "expected *3 array, got {:?}",
+            std::str::from_utf8(&resp.0)
+        );
+        assert!(
+            resp.0
+                .windows(b"$1\r\n1\r\n".len())
+                .any(|w| w == b"$1\r\n1\r\n"),
+            "missing score for 'a'"
+        );
+        assert!(
+            resp.0.windows(b"$-1\r\n".len()).any(|w| w == b"$-1\r\n"),
+            "missing null for missing member"
+        );
+        assert!(
+            resp.0
+                .windows(b"$1\r\n3\r\n".len())
+                .any(|w| w == b"$1\r\n3\r\n"),
+            "missing score for 'c'"
+        );
     }
 
     // ── ZRANGEBYLEX ──────────────────────────────────────────────────────────
@@ -8792,15 +9650,50 @@ mod tests {
         let mut conn = make_conn();
         let hub = make_hub();
         // All members must have the same score for lex ordering to be meaningful
-        dispatch(&args(&["ZADD", "zs", "0", "a", "0", "b", "0", "c", "0", "d"]), &store, &mut conn, &hub).await;
+        dispatch(
+            &args(&["ZADD", "zs", "0", "a", "0", "b", "0", "c", "0", "d"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
         // [a, (c] => "a", "b" (inclusive a, exclusive c)
-        let resp = dispatch(&args(&["ZRANGEBYLEX", "zs", "[a", "(c"]), &store, &mut conn, &hub).await;
-        assert!(resp.0.starts_with(b"*2\r\n"), "expected *2 array, got {:?}", std::str::from_utf8(&resp.0));
-        assert!(resp.0.windows(b"$1\r\na\r\n".len()).any(|w| w == b"$1\r\na\r\n"), "missing 'a'");
-        assert!(resp.0.windows(b"$1\r\nb\r\n".len()).any(|w| w == b"$1\r\nb\r\n"), "missing 'b'");
+        let resp = dispatch(
+            &args(&["ZRANGEBYLEX", "zs", "[a", "(c"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
+        assert!(
+            resp.0.starts_with(b"*2\r\n"),
+            "expected *2 array, got {:?}",
+            std::str::from_utf8(&resp.0)
+        );
+        assert!(
+            resp.0
+                .windows(b"$1\r\na\r\n".len())
+                .any(|w| w == b"$1\r\na\r\n"),
+            "missing 'a'"
+        );
+        assert!(
+            resp.0
+                .windows(b"$1\r\nb\r\n".len())
+                .any(|w| w == b"$1\r\nb\r\n"),
+            "missing 'b'"
+        );
         // - to + => all 4 members
-        let resp2 = dispatch(&args(&["ZRANGEBYLEX", "zs", "-", "+"]), &store, &mut conn, &hub).await;
-        assert!(resp2.0.starts_with(b"*4\r\n"), "expected *4 for unbounded range");
+        let resp2 = dispatch(
+            &args(&["ZRANGEBYLEX", "zs", "-", "+"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
+        assert!(
+            resp2.0.starts_with(b"*4\r\n"),
+            "expected *4 for unbounded range"
+        );
     }
 
     // ── ZLEXCOUNT ────────────────────────────────────────────────────────────
@@ -8810,12 +9703,30 @@ mod tests {
         let store = make_store();
         let mut conn = make_conn();
         let hub = make_hub();
-        dispatch(&args(&["ZADD", "zs", "0", "a", "0", "b", "0", "c", "0", "d"]), &store, &mut conn, &hub).await;
+        dispatch(
+            &args(&["ZADD", "zs", "0", "a", "0", "b", "0", "c", "0", "d"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
         // [a, [c] => "a", "b", "c" => 3
-        let resp = dispatch(&args(&["ZLEXCOUNT", "zs", "[a", "[c"]), &store, &mut conn, &hub).await;
+        let resp = dispatch(
+            &args(&["ZLEXCOUNT", "zs", "[a", "[c"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
         assert_eq!(parse_int_resp(&resp.0), 3);
         // - to + => 4
-        let resp2 = dispatch(&args(&["ZLEXCOUNT", "zs", "-", "+"]), &store, &mut conn, &hub).await;
+        let resp2 = dispatch(
+            &args(&["ZLEXCOUNT", "zs", "-", "+"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
         assert_eq!(parse_int_resp(&resp2.0), 4);
     }
 
@@ -8826,9 +9737,21 @@ mod tests {
         let store = make_store();
         let mut conn = make_conn();
         let hub = make_hub();
-        dispatch(&args(&["ZADD", "zs", "1", "a", "2", "b", "3", "c"]), &store, &mut conn, &hub).await;
+        dispatch(
+            &args(&["ZADD", "zs", "1", "a", "2", "b", "3", "c"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
         // remove ranks 0..=1 => removes "a" and "b" (2 members)
-        let resp = dispatch(&args(&["ZREMRANGEBYRANK", "zs", "0", "1"]), &store, &mut conn, &hub).await;
+        let resp = dispatch(
+            &args(&["ZREMRANGEBYRANK", "zs", "0", "1"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
         assert_eq!(parse_int_resp(&resp.0), 2);
         // only "c" should remain
         let card = dispatch(&args(&["ZCARD", "zs"]), &store, &mut conn, &hub).await;
@@ -8842,9 +9765,21 @@ mod tests {
         let store = make_store();
         let mut conn = make_conn();
         let hub = make_hub();
-        dispatch(&args(&["ZADD", "zs", "1", "a", "2", "b", "3", "c"]), &store, &mut conn, &hub).await;
+        dispatch(
+            &args(&["ZADD", "zs", "1", "a", "2", "b", "3", "c"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
         // remove scores 1..=2 => removes "a" and "b"
-        let resp = dispatch(&args(&["ZREMRANGEBYSCORE", "zs", "1", "2"]), &store, &mut conn, &hub).await;
+        let resp = dispatch(
+            &args(&["ZREMRANGEBYSCORE", "zs", "1", "2"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
         assert_eq!(parse_int_resp(&resp.0), 2);
         let card = dispatch(&args(&["ZCARD", "zs"]), &store, &mut conn, &hub).await;
         assert_eq!(parse_int_resp(&card.0), 1);
@@ -8857,9 +9792,21 @@ mod tests {
         let store = make_store();
         let mut conn = make_conn();
         let hub = make_hub();
-        dispatch(&args(&["ZADD", "zs", "0", "a", "0", "b", "0", "c", "0", "d"]), &store, &mut conn, &hub).await;
+        dispatch(
+            &args(&["ZADD", "zs", "0", "a", "0", "b", "0", "c", "0", "d"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
         // remove [a, [b] => removes "a" and "b"
-        let resp = dispatch(&args(&["ZREMRANGEBYLEX", "zs", "[a", "[b"]), &store, &mut conn, &hub).await;
+        let resp = dispatch(
+            &args(&["ZREMRANGEBYLEX", "zs", "[a", "[b"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
         assert_eq!(parse_int_resp(&resp.0), 2);
         let card = dispatch(&args(&["ZCARD", "zs"]), &store, &mut conn, &hub).await;
         assert_eq!(parse_int_resp(&card.0), 2);
@@ -8872,12 +9819,27 @@ mod tests {
         let store = make_store();
         let mut conn = make_conn();
         let hub = make_hub();
-        dispatch(&args(&["ZADD", "zs", "1", "a", "2", "b", "3", "c"]), &store, &mut conn, &hub).await;
+        dispatch(
+            &args(&["ZADD", "zs", "1", "a", "2", "b", "3", "c"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
         // ZPOPMIN without count => returns [member, score] for the lowest
         let resp = dispatch(&args(&["ZPOPMIN", "zs"]), &store, &mut conn, &hub).await;
         // expect *2 array: "a", "1"
-        assert!(resp.0.starts_with(b"*2\r\n"), "expected *2 array, got {:?}", std::str::from_utf8(&resp.0));
-        assert!(resp.0.windows(b"$1\r\na\r\n".len()).any(|w| w == b"$1\r\na\r\n"), "expected member 'a'");
+        assert!(
+            resp.0.starts_with(b"*2\r\n"),
+            "expected *2 array, got {:?}",
+            std::str::from_utf8(&resp.0)
+        );
+        assert!(
+            resp.0
+                .windows(b"$1\r\na\r\n".len())
+                .any(|w| w == b"$1\r\na\r\n"),
+            "expected member 'a'"
+        );
         // cardinality should now be 2
         let card = dispatch(&args(&["ZCARD", "zs"]), &store, &mut conn, &hub).await;
         assert_eq!(parse_int_resp(&card.0), 2);
@@ -8890,12 +9852,27 @@ mod tests {
         let store = make_store();
         let mut conn = make_conn();
         let hub = make_hub();
-        dispatch(&args(&["ZADD", "zs", "1", "a", "2", "b", "3", "c"]), &store, &mut conn, &hub).await;
+        dispatch(
+            &args(&["ZADD", "zs", "1", "a", "2", "b", "3", "c"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
         // ZPOPMAX without count => returns [member, score] for the highest
         let resp = dispatch(&args(&["ZPOPMAX", "zs"]), &store, &mut conn, &hub).await;
         // expect *2 array: "c", "3"
-        assert!(resp.0.starts_with(b"*2\r\n"), "expected *2 array, got {:?}", std::str::from_utf8(&resp.0));
-        assert!(resp.0.windows(b"$1\r\nc\r\n".len()).any(|w| w == b"$1\r\nc\r\n"), "expected member 'c'");
+        assert!(
+            resp.0.starts_with(b"*2\r\n"),
+            "expected *2 array, got {:?}",
+            std::str::from_utf8(&resp.0)
+        );
+        assert!(
+            resp.0
+                .windows(b"$1\r\nc\r\n".len())
+                .any(|w| w == b"$1\r\nc\r\n"),
+            "expected member 'c'"
+        );
         // cardinality should now be 2
         let card = dispatch(&args(&["ZCARD", "zs"]), &store, &mut conn, &hub).await;
         assert_eq!(parse_int_resp(&card.0), 2);
@@ -8908,16 +9885,34 @@ mod tests {
         let store = make_store();
         let mut conn = make_conn();
         let hub = make_hub();
-        dispatch(&args(&["ZADD", "zs", "1", "a", "2", "b", "3", "c"]), &store, &mut conn, &hub).await;
+        dispatch(
+            &args(&["ZADD", "zs", "1", "a", "2", "b", "3", "c"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
         // Without count => single bulk string (one of a/b/c)
         let resp = dispatch(&args(&["ZRANDMEMBER", "zs"]), &store, &mut conn, &hub).await;
-        assert!(resp.0.starts_with(b"$"), "expected bulk string, got {:?}", std::str::from_utf8(&resp.0));
+        assert!(
+            resp.0.starts_with(b"$"),
+            "expected bulk string, got {:?}",
+            std::str::from_utf8(&resp.0)
+        );
         // With count 2 => array of 2 distinct members
         let resp2 = dispatch(&args(&["ZRANDMEMBER", "zs", "2"]), &store, &mut conn, &hub).await;
-        assert!(resp2.0.starts_with(b"*2\r\n"), "expected *2 array, got {:?}", std::str::from_utf8(&resp2.0));
+        assert!(
+            resp2.0.starts_with(b"*2\r\n"),
+            "expected *2 array, got {:?}",
+            std::str::from_utf8(&resp2.0)
+        );
         // Negative count allows repeats; -5 on a 3-member set => array of 5
         let resp3 = dispatch(&args(&["ZRANDMEMBER", "zs", "-5"]), &store, &mut conn, &hub).await;
-        assert!(resp3.0.starts_with(b"*5\r\n"), "expected *5 array with repeats, got {:?}", std::str::from_utf8(&resp3.0));
+        assert!(
+            resp3.0.starts_with(b"*5\r\n"),
+            "expected *5 array with repeats, got {:?}",
+            std::str::from_utf8(&resp3.0)
+        );
     }
 
     // ── SREM ─────────────────────────────────────────────────────────────────
@@ -9008,8 +10003,7 @@ mod tests {
         let store = make_store();
         cmd_sadd(&args(&["SADD", "s1", "a", "b"]), &store).await;
         cmd_sadd(&args(&["SADD", "s2", "b", "c"]), &store).await;
-        let members =
-            parse_keys_resp(&cmd_sunion(&args(&["SUNION", "s1", "s2"]), &store).await);
+        let members = parse_keys_resp(&cmd_sunion(&args(&["SUNION", "s1", "s2"]), &store).await);
         assert_eq!(members, vec!["a", "b", "c"]);
     }
 
@@ -9017,8 +10011,7 @@ mod tests {
     async fn sunion_missing_key_treated_as_empty() {
         let store = make_store();
         cmd_sadd(&args(&["SADD", "s1", "x"]), &store).await;
-        let members =
-            parse_keys_resp(&cmd_sunion(&args(&["SUNION", "s1", "ghost"]), &store).await);
+        let members = parse_keys_resp(&cmd_sunion(&args(&["SUNION", "s1", "ghost"]), &store).await);
         assert_eq!(members, vec!["x"]);
     }
 
@@ -9029,8 +10022,7 @@ mod tests {
         let store = make_store();
         cmd_sadd(&args(&["SADD", "s1", "a", "b", "c"]), &store).await;
         cmd_sadd(&args(&["SADD", "s2", "b", "c", "d"]), &store).await;
-        let members =
-            parse_keys_resp(&cmd_sinter(&args(&["SINTER", "s1", "s2"]), &store).await);
+        let members = parse_keys_resp(&cmd_sinter(&args(&["SINTER", "s1", "s2"]), &store).await);
         assert_eq!(members, vec!["b", "c"]);
     }
 
@@ -9070,11 +10062,9 @@ mod tests {
         let store = make_store();
         cmd_sadd(&args(&["SADD", "s1", "a", "b"]), &store).await;
         cmd_sadd(&args(&["SADD", "s2", "b", "c"]), &store).await;
-        let resp =
-            cmd_sunionstore(&args(&["SUNIONSTORE", "dst", "s1", "s2"]), &store).await;
+        let resp = cmd_sunionstore(&args(&["SUNIONSTORE", "dst", "s1", "s2"]), &store).await;
         assert_eq!(parse_int_resp(&resp), 3);
-        let members =
-            parse_keys_resp(&cmd_smembers(&args(&["SMEMBERS", "dst"]), &store).await);
+        let members = parse_keys_resp(&cmd_smembers(&args(&["SMEMBERS", "dst"]), &store).await);
         assert_eq!(members, vec!["a", "b", "c"]);
     }
 
@@ -9084,8 +10074,7 @@ mod tests {
         cmd_sadd(&args(&["SADD", "dst", "old"]), &store).await;
         cmd_sadd(&args(&["SADD", "src", "new"]), &store).await;
         cmd_sunionstore(&args(&["SUNIONSTORE", "dst", "src"]), &store).await;
-        let members =
-            parse_keys_resp(&cmd_smembers(&args(&["SMEMBERS", "dst"]), &store).await);
+        let members = parse_keys_resp(&cmd_smembers(&args(&["SMEMBERS", "dst"]), &store).await);
         assert_eq!(members, vec!["new"]);
     }
 
@@ -9096,11 +10085,9 @@ mod tests {
         let store = make_store();
         cmd_sadd(&args(&["SADD", "s1", "a", "b", "c"]), &store).await;
         cmd_sadd(&args(&["SADD", "s2", "b", "c", "d"]), &store).await;
-        let resp =
-            cmd_sinterstore(&args(&["SINTERSTORE", "dst", "s1", "s2"]), &store).await;
+        let resp = cmd_sinterstore(&args(&["SINTERSTORE", "dst", "s1", "s2"]), &store).await;
         assert_eq!(parse_int_resp(&resp), 2);
-        let members =
-            parse_keys_resp(&cmd_smembers(&args(&["SMEMBERS", "dst"]), &store).await);
+        let members = parse_keys_resp(&cmd_smembers(&args(&["SMEMBERS", "dst"]), &store).await);
         assert_eq!(members, vec!["b", "c"]);
     }
 
@@ -9108,8 +10095,7 @@ mod tests {
     async fn sinterstore_missing_source_stores_empty_set() {
         let store = make_store();
         cmd_sadd(&args(&["SADD", "s1", "a"]), &store).await;
-        let resp =
-            cmd_sinterstore(&args(&["SINTERSTORE", "dst", "s1", "ghost"]), &store).await;
+        let resp = cmd_sinterstore(&args(&["SINTERSTORE", "dst", "s1", "ghost"]), &store).await;
         assert_eq!(parse_int_resp(&resp), 0);
         // dst exists but is an empty set; SCARD should return 0.
         let card = cmd_scard(&args(&["SCARD", "dst"]), &store).await;
@@ -9123,11 +10109,9 @@ mod tests {
         let store = make_store();
         cmd_sadd(&args(&["SADD", "s1", "a", "b", "c"]), &store).await;
         cmd_sadd(&args(&["SADD", "s2", "b", "c"]), &store).await;
-        let resp =
-            cmd_sdiffstore(&args(&["SDIFFSTORE", "dst", "s1", "s2"]), &store).await;
+        let resp = cmd_sdiffstore(&args(&["SDIFFSTORE", "dst", "s1", "s2"]), &store).await;
         assert_eq!(parse_int_resp(&resp), 1);
-        let members =
-            parse_keys_resp(&cmd_smembers(&args(&["SMEMBERS", "dst"]), &store).await);
+        let members = parse_keys_resp(&cmd_smembers(&args(&["SMEMBERS", "dst"]), &store).await);
         assert_eq!(members, vec!["a"]);
     }
 
@@ -9135,8 +10119,7 @@ mod tests {
     async fn sdiffstore_missing_first_source_stores_empty_set() {
         let store = make_store();
         cmd_sadd(&args(&["SADD", "s2", "a"]), &store).await;
-        let resp =
-            cmd_sdiffstore(&args(&["SDIFFSTORE", "dst", "ghost", "s2"]), &store).await;
+        let resp = cmd_sdiffstore(&args(&["SDIFFSTORE", "dst", "ghost", "s2"]), &store).await;
         assert_eq!(parse_int_resp(&resp), 0);
         let card = cmd_scard(&args(&["SCARD", "dst"]), &store).await;
         assert_eq!(parse_int_resp(&card), 0);
@@ -9153,15 +10136,11 @@ mod tests {
         assert_eq!(parse_int_resp(&resp), 1);
         // "a" should now be in dst, not in src.
         assert_eq!(
-            parse_int_resp(
-                &cmd_sismember(&args(&["SISMEMBER", "src", "a"]), &store).await
-            ),
+            parse_int_resp(&cmd_sismember(&args(&["SISMEMBER", "src", "a"]), &store).await),
             0
         );
         assert_eq!(
-            parse_int_resp(
-                &cmd_sismember(&args(&["SISMEMBER", "dst", "a"]), &store).await
-            ),
+            parse_int_resp(&cmd_sismember(&args(&["SISMEMBER", "dst", "a"]), &store).await),
             1
         );
     }
@@ -9458,8 +10437,7 @@ mod tests {
     async fn linsert_pivot_not_found_returns_minus_one() {
         let store = make_store();
         cmd_rpush(&args(&["RPUSH", "l", "a", "b"]), &store).await;
-        let resp =
-            cmd_linsert(&args(&["LINSERT", "l", "BEFORE", "zzz", "x"]), &store).await;
+        let resp = cmd_linsert(&args(&["LINSERT", "l", "BEFORE", "zzz", "x"]), &store).await;
         assert_eq!(parse_int_resp(&resp), -1);
     }
 
@@ -9491,8 +10469,7 @@ mod tests {
         // src list: ["a", "b", "c"]
         cmd_rpush(&args(&["RPUSH", "src", "a", "b", "c"]), &store).await;
         // Pop from LEFT of src, push to RIGHT of dst.
-        let resp =
-            cmd_lmove(&args(&["LMOVE", "src", "dst", "LEFT", "RIGHT"]), &store).await;
+        let resp = cmd_lmove(&args(&["LMOVE", "src", "dst", "LEFT", "RIGHT"]), &store).await;
         // Returned element should be "a".
         assert_eq!(&*resp, b"$1\r\na\r\n");
         // src should now have length 2.
@@ -9506,8 +10483,7 @@ mod tests {
     #[tokio::test]
     async fn lmove_returns_null_when_source_absent() {
         let store = make_store();
-        let resp =
-            cmd_lmove(&args(&["LMOVE", "ghost", "dst", "LEFT", "RIGHT"]), &store).await;
+        let resp = cmd_lmove(&args(&["LMOVE", "ghost", "dst", "LEFT", "RIGHT"]), &store).await;
         assert_eq!(&*resp, b"$-1\r\n");
     }
 
@@ -9583,8 +10559,17 @@ mod tests {
         let hub = make_hub();
         cmd_set(&args(&["SET", "k", "v"]), &store).await;
         let future_ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 3600;
-        let (r, _) = dispatch(&args(&["EXPIREAT", "k", &future_ts.to_string()]), &store, &mut conn, &hub).await;
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600;
+        let (r, _) = dispatch(
+            &args(&["EXPIREAT", "k", &future_ts.to_string()]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
         assert_eq!(parse_int_resp(&r), 1);
     }
 
@@ -9595,8 +10580,17 @@ mod tests {
         let hub = make_hub();
         cmd_set(&args(&["SET", "k", "v"]), &store).await;
         let future_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64 + 60_000;
-        let (r, _) = dispatch(&args(&["PEXPIREAT", "k", &future_ms.to_string()]), &store, &mut conn, &hub).await;
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 60_000;
+        let (r, _) = dispatch(
+            &args(&["PEXPIREAT", "k", &future_ms.to_string()]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
         assert_eq!(parse_int_resp(&r), 1);
     }
 
@@ -9647,7 +10641,13 @@ mod tests {
         let store = make_store();
         let mut conn = make_conn();
         let hub = make_hub();
-        let (r, _) = dispatch(&args(&["RENAME", "missing", "dst"]), &store, &mut conn, &hub).await;
+        let (r, _) = dispatch(
+            &args(&["RENAME", "missing", "dst"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
         assert!(r.starts_with(b"-ERR"));
     }
 
@@ -9723,7 +10723,13 @@ mod tests {
         let hub = make_hub();
         cmd_set(&args(&["SET", "a", "1"]), &store).await;
         cmd_set(&args(&["SET", "b", "2"]), &store).await;
-        let (r, _) = dispatch(&args(&["TOUCH", "a", "b", "missing"]), &store, &mut conn, &hub).await;
+        let (r, _) = dispatch(
+            &args(&["TOUCH", "a", "b", "missing"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
         assert_eq!(parse_int_resp(&r), 2);
     }
 
@@ -9734,7 +10740,13 @@ mod tests {
         let hub = make_hub();
         cmd_set(&args(&["SET", "a", "1"]), &store).await;
         cmd_set(&args(&["SET", "b", "2"]), &store).await;
-        let (r, _) = dispatch(&args(&["UNLINK", "a", "b", "missing"]), &store, &mut conn, &hub).await;
+        let (r, _) = dispatch(
+            &args(&["UNLINK", "a", "b", "missing"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
         assert_eq!(parse_int_resp(&r), 2);
     }
 
@@ -9796,7 +10808,13 @@ mod tests {
         let store = make_store();
         let mut conn = make_conn();
         let hub = make_hub();
-        let (r, _) = dispatch(&args(&["CONFIG", "GET", "maxmemory"]), &store, &mut conn, &hub).await;
+        let (r, _) = dispatch(
+            &args(&["CONFIG", "GET", "maxmemory"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
         assert!(r.starts_with(b"*"));
     }
 
@@ -9816,7 +10834,11 @@ mod tests {
         let hub = make_hub();
         let (r, _) = dispatch(&args(&["COMMAND"]), &store, &mut conn, &hub).await;
         // COMMAND returns an array (possibly empty), not an error
-        assert!(!r.starts_with(b"-"), "COMMAND returned error: {:?}", std::str::from_utf8(&r));
+        assert!(
+            !r.starts_with(b"-"),
+            "COMMAND returned error: {:?}",
+            std::str::from_utf8(&r)
+        );
         assert!(r.starts_with(b"*"), "expected array for COMMAND");
     }
 
@@ -9843,7 +10865,13 @@ mod tests {
         let store = make_store();
         let mut conn = make_conn();
         let hub = make_hub();
-        let (r, _) = dispatch(&args(&["CLIENT", "SETNAME", "myconn"]), &store, &mut conn, &hub).await;
+        let (r, _) = dispatch(
+            &args(&["CLIENT", "SETNAME", "myconn"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
         assert_eq!(&*r, b"+OK\r\n");
         let (r2, _) = dispatch(&args(&["CLIENT", "GETNAME"]), &store, &mut conn, &hub).await;
         assert_eq!(&*r2, b"$6\r\nmyconn\r\n");

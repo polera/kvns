@@ -77,7 +77,17 @@ jobs:
           cat > "$LINKER_SCRIPT" <<'EOF'
           #!/usr/bin/env bash
           set -euo pipefail
-          "${GITHUB_WORKSPACE}/zig/zig" cc -target "${{ matrix.zig_target }}" "$@"
+
+          # rustc adds this GNU ld workaround for AArch64, but Zig's linker does
+          # not recognize it. Drop only that flag and preserve every other arg.
+          args=()
+          for arg in "$@"; do
+            if [[ "$arg" != "-Wl,--fix-cortex-a53-843419" ]]; then
+              args+=("$arg")
+            fi
+          done
+
+          "${GITHUB_WORKSPACE}/zig/zig" cc -target "${{ matrix.zig_target }}" "${args[@]}"
           EOF
           chmod +x "$LINKER_SCRIPT"
 

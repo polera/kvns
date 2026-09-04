@@ -160,8 +160,12 @@ impl Config {
             .unwrap_or(cfg.shared_values);
         cfg.max_clients = Self::env_parse("KVNS_MAX_CLIENTS", cfg.max_clients, |v| *v > 0);
         cfg.max_resp_args = Self::env_parse("KVNS_MAX_RESP_ARGS", cfg.max_resp_args, |v| *v > 0);
-        cfg.max_resp_bulk_len = Self::env_parse("KVNS_MAX_RESP_BULK_LEN", cfg.max_resp_bulk_len, |v| *v > 0);
-        cfg.max_resp_inline_len = Self::env_parse("KVNS_MAX_RESP_INLINE_LEN", cfg.max_resp_inline_len, |v| *v > 0);
+        cfg.max_resp_bulk_len =
+            Self::env_parse("KVNS_MAX_RESP_BULK_LEN", cfg.max_resp_bulk_len, |v| *v > 0);
+        cfg.max_resp_inline_len =
+            Self::env_parse("KVNS_MAX_RESP_INLINE_LEN", cfg.max_resp_inline_len, |v| {
+                *v > 0
+            });
         Ok(cfg)
     }
 
@@ -880,10 +884,7 @@ mod tests {
             None,
         )
         .unwrap_err();
-        assert_eq!(
-            err,
-            ConfigError::InvalidEvictionPolicy("fifo".to_string())
-        );
+        assert_eq!(err, ConfigError::InvalidEvictionPolicy("fifo".to_string()));
     }
 
     #[test]

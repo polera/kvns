@@ -58,7 +58,11 @@ impl Value {
             // Count only the sorted vec (8 bytes for f64 score + member bytes).
             // The index HashMap is a derived structure; including it would
             // double-count every member and inflate OOM/eviction thresholds.
-            Value::ZSet(data) => data.sorted.iter().map(|e| 8 + e.member.len()).sum::<usize>(),
+            Value::ZSet(data) => data
+                .sorted
+                .iter()
+                .map(|e| 8 + e.member.len())
+                .sum::<usize>(),
         }
     }
 
@@ -565,7 +569,10 @@ impl Db {
 
         let nb = match self.namespace_bytes.get_mut(namespace) {
             Some(nb) => nb,
-            None => self.namespace_bytes.entry(namespace.to_owned()).or_insert(0),
+            None => self
+                .namespace_bytes
+                .entry(namespace.to_owned())
+                .or_insert(0),
         };
         *nb = nb.saturating_sub(old_size).saturating_add(new_size);
         let ns_bytes = *nb;
@@ -753,12 +760,20 @@ impl StoreShards {
     }
 
     /// Write-lock the single shard owning `(ns, key)`.
-    pub(crate) fn write_shard(&self, ns: impl AsRef<str>, key: impl AsRef<str>) -> RwLockWriteGuard<'_, Db> {
+    pub(crate) fn write_shard(
+        &self,
+        ns: impl AsRef<str>,
+        key: impl AsRef<str>,
+    ) -> RwLockWriteGuard<'_, Db> {
         self.shards[self.shard_index(ns.as_ref(), key.as_ref())].write()
     }
 
     /// Read-lock the single shard owning `(ns, key)`.
-    pub(crate) fn read_shard(&self, ns: impl AsRef<str>, key: impl AsRef<str>) -> RwLockReadGuard<'_, Db> {
+    pub(crate) fn read_shard(
+        &self,
+        ns: impl AsRef<str>,
+        key: impl AsRef<str>,
+    ) -> RwLockReadGuard<'_, Db> {
         self.shards[self.shard_index(ns.as_ref(), key.as_ref())].read()
     }
 
@@ -869,7 +884,10 @@ mod tests {
     fn valuecell_inline_read_and_mutate() {
         let mut cell = ValueCell::Inline(Value::String(b"hello".to_vec()));
         assert_eq!(cell.as_string(), Some(b"hello".as_slice()));
-        cell.as_mut().as_string_mut().unwrap().extend_from_slice(b" world");
+        cell.as_mut()
+            .as_string_mut()
+            .unwrap()
+            .extend_from_slice(b" world");
         assert_eq!(cell.as_string(), Some(b"hello world".as_slice()));
     }
 
@@ -877,7 +895,10 @@ mod tests {
     fn valuecell_shared_read_and_mutate() {
         let mut cell = ValueCell::Shared(Arc::new(Value::String(b"hello".to_vec())));
         assert_eq!(cell.as_string(), Some(b"hello".as_slice()));
-        cell.as_mut().as_string_mut().unwrap().extend_from_slice(b" world");
+        cell.as_mut()
+            .as_string_mut()
+            .unwrap()
+            .extend_from_slice(b" world");
         assert_eq!(cell.as_string(), Some(b"hello world".as_slice()));
     }
 
@@ -908,11 +929,7 @@ mod tests {
     // Returns the per-entry size: ns.len() + key.len() + value.len().
     fn populate_ns(db: &mut Db, ns: &str, entries: &[(&str, u64)], value: &[u8]) -> usize {
         for (key, hits) in entries {
-            db.put(
-                ns,
-                key,
-                Entry::new(value.to_vec(), None),
-            );
+            db.put(ns, key, Entry::new(value.to_vec(), None));
             db.entries
                 .get_mut(ns)
                 .unwrap()
@@ -941,11 +958,7 @@ mod tests {
         // threshold=1.0 → threshold_bytes=100; used_bytes=6 < 100 → no eviction
         let mut db = make_db_with_eviction(100, 1.0, EvictionPolicy::Lfu);
         // "ns"(2) + "a"(1) + "vvv"(3) = 6
-        db.put(
-            "ns",
-            "a",
-            Entry::new(b"vvv".to_vec(), None),
-        );
+        db.put("ns", "a", Entry::new(b"vvv".to_vec(), None));
         assert_eq!(db.used_bytes, 6);
         // net_delta=100: 6+100=106 > 100, but used_bytes=6 < threshold_bytes=100
         assert!(!db.evict_for_write("ns", 100));
@@ -989,11 +1002,7 @@ mod tests {
         // Only 6 bytes available to free (evict "a"), but 6 < overflow=6 → freed=6 >= overflow=6 → fits
         // Actually 6-6+10 = 10 <= 10 → true. Let's use a bigger delta.
         // net_delta=15: 6+15=21 > 10, overflow=11; only "a"(6) can be evicted → freed=6 < 11
-        db.put(
-            "ns",
-            "a",
-            Entry::new(b"vvv".to_vec(), None),
-        );
+        db.put("ns", "a", Entry::new(b"vvv".to_vec(), None));
         assert!(!db.evict_for_write("ns", 15));
     }
 
@@ -1028,11 +1037,7 @@ mod tests {
     #[test]
     fn net_delta_existing_key_grows() {
         let mut db = Db::new(1000);
-        db.put(
-            "ns",
-            "k",
-            Entry::new(b"hi".to_vec(), None),
-        );
+        db.put("ns", "k", Entry::new(b"hi".to_vec(), None));
         // old: "ns"(2)+"k"(1)+"hi"(2)=5; new: "ns"(2)+"k"(1)+"hello"(5)=8; delta=3
         assert_eq!(db.net_delta("ns", "k", 5), 3);
     }
@@ -1040,11 +1045,7 @@ mod tests {
     #[test]
     fn net_delta_existing_key_shrinks_returns_zero() {
         let mut db = Db::new(1000);
-        db.put(
-            "ns",
-            "k",
-            Entry::new(b"hello".to_vec(), None),
-        );
+        db.put("ns", "k", Entry::new(b"hello".to_vec(), None));
         // old=8, new=5: saturating_sub → 0
         assert_eq!(db.net_delta("ns", "k", 2), 0);
     }
@@ -1087,26 +1088,16 @@ mod tests {
     #[test]
     fn mark_ear_marks_existing_non_expired_key() {
         let mut db = Db::new(1000);
-        db.put(
-            "ns",
-            "k",
-            Entry::new(b"v".to_vec(), None),
-        );
+        db.put("ns", "k", Entry::new(b"v".to_vec(), None));
         db.mark_ear("ns", "k");
-        assert!(
-            db.ear_pending
-                .contains(&("ns".to_owned(), "k".to_owned()))
-        );
+        assert!(db.ear_pending.contains(&("ns".to_owned(), "k".to_owned())));
     }
 
     #[test]
     fn mark_ear_does_not_mark_missing_key() {
         let mut db = Db::new(1000);
         db.mark_ear("ns", "k");
-        assert!(
-            !db.ear_pending
-                .contains(&("ns".to_owned(), "k".to_owned()))
-        );
+        assert!(!db.ear_pending.contains(&("ns".to_owned(), "k".to_owned())));
     }
 
     #[test]
@@ -1119,60 +1110,32 @@ mod tests {
         };
         db.put("ns", "k", expired);
         db.mark_ear("ns", "k");
-        assert!(
-            !db.ear_pending
-                .contains(&("ns".to_owned(), "k".to_owned()))
-        );
+        assert!(!db.ear_pending.contains(&("ns".to_owned(), "k".to_owned())));
     }
 
     #[test]
     fn put_clears_ear_mark() {
         let mut db = Db::new(1000);
-        db.put(
-            "ns",
-            "k",
-            Entry::new(b"v".to_vec(), None),
-        );
+        db.put("ns", "k", Entry::new(b"v".to_vec(), None));
         db.mark_ear("ns", "k");
-        assert!(
-            db.ear_pending
-                .contains(&("ns".to_owned(), "k".to_owned()))
-        );
-        db.put(
-            "ns",
-            "k",
-            Entry::new(b"v2".to_vec(), None),
-        );
-        assert!(
-            !db.ear_pending
-                .contains(&("ns".to_owned(), "k".to_owned()))
-        );
+        assert!(db.ear_pending.contains(&("ns".to_owned(), "k".to_owned())));
+        db.put("ns", "k", Entry::new(b"v2".to_vec(), None));
+        assert!(!db.ear_pending.contains(&("ns".to_owned(), "k".to_owned())));
     }
 
     #[test]
     fn delete_clears_ear_mark() {
         let mut db = Db::new(1000);
-        db.put(
-            "ns",
-            "k",
-            Entry::new(b"v".to_vec(), None),
-        );
+        db.put("ns", "k", Entry::new(b"v".to_vec(), None));
         db.mark_ear("ns", "k");
         db.delete("ns", "k");
-        assert!(
-            !db.ear_pending
-                .contains(&("ns".to_owned(), "k".to_owned()))
-        );
+        assert!(!db.ear_pending.contains(&("ns".to_owned(), "k".to_owned())));
     }
 
     #[test]
     fn flush_all_clears_ear_marks() {
         let mut db = Db::new(1000);
-        db.put(
-            "ns",
-            "k",
-            Entry::new(b"v".to_vec(), None),
-        );
+        db.put("ns", "k", Entry::new(b"v".to_vec(), None));
         db.mark_ear("ns", "k");
         db.flush_all();
         assert!(db.ear_pending.is_empty());

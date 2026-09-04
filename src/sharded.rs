@@ -34,7 +34,10 @@ struct ParsedKey {
     shard_idx: usize,
 }
 
-type ShardWriteGuard<'a> = (usize, parking_lot::RwLockWriteGuard<'a, AHashMap<CanonicalKey, ShardedEntry>>);
+type ShardWriteGuard<'a> = (
+    usize,
+    parking_lot::RwLockWriteGuard<'a, AHashMap<CanonicalKey, ShardedEntry>>,
+);
 
 pub(crate) struct ShardedDb {
     shards: Vec<RwLock<AHashMap<CanonicalKey, ShardedEntry>>>,
@@ -151,9 +154,7 @@ impl ShardedDb {
         let expired = shard
             .get(&parsed.canonical)
             .is_some_and(|entry| entry.expiry.is_some_and(|deadline| now >= deadline));
-        if expired
-            && let Some(entry) = shard.remove(&parsed.canonical)
-        {
+        if expired && let Some(entry) = shard.remove(&parsed.canonical) {
             let size = Self::entry_size(parsed.key_len, entry.value.len());
             self.release_bytes(size);
         }
@@ -189,17 +190,16 @@ impl ShardedDb {
         None
     }
 
-    fn put_value(
-        &self,
-        raw_key: &[u8],
-        value: Vec<u8>,
-        ttl: Option<Duration>,
-    ) -> Result<(), ()> {
+    fn put_value(&self, raw_key: &[u8], value: Vec<u8>, ttl: Option<Duration>) -> Result<(), ()> {
         let parsed = self.parse_key(raw_key);
         let key_len = parsed.key_len;
 
         // Only pay the clock cost when TTL keys are actually in use.
-        let now_opt = if ttl.is_some() { Some(Instant::now()) } else { self.now_if_ttl() };
+        let now_opt = if ttl.is_some() {
+            Some(Instant::now())
+        } else {
+            self.now_if_ttl()
+        };
 
         let mut shard = self.shards[parsed.shard_idx].write();
         if let Some(now) = now_opt {
@@ -491,10 +491,7 @@ fn parse_i64_arg(raw: &[u8]) -> Result<i64, Cow<'static, [u8]>> {
 /// This is a synchronous function — all shard operations use `parking_lot::RwLock`
 /// which never needs to `.await`. The `async fn` wrapper was removed to eliminate
 /// per-command future construction overhead.
-pub(crate) fn dispatch(
-    args: &mut [Vec<u8>],
-    store: &ShardedStore,
-) -> (Cow<'static, [u8]>, bool) {
+pub(crate) fn dispatch(args: &mut [Vec<u8>], store: &ShardedStore) -> (Cow<'static, [u8]>, bool) {
     if args.is_empty() {
         return (resp_err("empty command"), false);
     }
@@ -523,14 +520,18 @@ pub(crate) fn dispatch(
             }
         }
         b"GET" => {
-            if args.len() != 2 { return (wrong_args(&args[0]), false); }
+            if args.len() != 2 {
+                return (wrong_args(&args[0]), false);
+            }
             match store.get_value(&args[1]) {
                 Some(value) => resp_bulk(&value),
                 None => resp_null(),
             }
         }
         b"MGET" => {
-            if args.len() < 2 { return (wrong_args(&args[0]), false); }
+            if args.len() < 2 {
+                return (wrong_args(&args[0]), false);
+            }
             let key_count = args.len() - 1;
             let mut out = Vec::with_capacity(16 + key_count * 32);
             append_array_header(&mut out, key_count);
@@ -575,7 +576,9 @@ pub(crate) fn dispatch(
             };
         }
         b"SETNX" => {
-            if args.len() != 3 { return (wrong_args(&args[0]), false); }
+            if args.len() != 3 {
+                return (wrong_args(&args[0]), false);
+            }
             let value = std::mem::take(&mut args[2]);
             return match store.put_value_if_absent(&args[1], value) {
                 Ok(true) => (resp_int(1), false),
@@ -584,14 +587,18 @@ pub(crate) fn dispatch(
             };
         }
         b"INCR" => {
-            if args.len() != 2 { return (wrong_args(&args[0]), false); }
+            if args.len() != 2 {
+                return (wrong_args(&args[0]), false);
+            }
             return match store.apply_integer_delta(&args[1], 1, "increment would overflow") {
                 Ok(next) => (resp_int(next), false),
                 Err(err) => (err, false),
             };
         }
         b"INCRBY" => {
-            if args.len() != 3 { return (wrong_args(&args[0]), false); }
+            if args.len() != 3 {
+                return (wrong_args(&args[0]), false);
+            }
             let by = match parse_i64_arg(&args[2]) {
                 Ok(v) => v,
                 Err(err) => return (err, false),
@@ -602,14 +609,18 @@ pub(crate) fn dispatch(
             };
         }
         b"DECR" => {
-            if args.len() != 2 { return (wrong_args(&args[0]), false); }
+            if args.len() != 2 {
+                return (wrong_args(&args[0]), false);
+            }
             return match store.apply_integer_delta(&args[1], -1, "decrement would overflow") {
                 Ok(next) => (resp_int(next), false),
                 Err(err) => (err, false),
             };
         }
         b"DECRBY" => {
-            if args.len() != 3 { return (wrong_args(&args[0]), false); }
+            if args.len() != 3 {
+                return (wrong_args(&args[0]), false);
+            }
             let by = match parse_i64_arg(&args[2]) {
                 Ok(v) => v,
                 Err(err) => return (err, false),
@@ -624,14 +635,18 @@ pub(crate) fn dispatch(
             };
         }
         b"STRLEN" => {
-            if args.len() != 2 { return (wrong_args(&args[0]), false); }
+            if args.len() != 2 {
+                return (wrong_args(&args[0]), false);
+            }
             match store.get_value(&args[1]) {
                 Some(value) => resp_int(value.len() as i64),
                 None => resp_int(0),
             }
         }
         b"TYPE" => {
-            if args.len() != 2 { return (wrong_args(&args[0]), false); }
+            if args.len() != 2 {
+                return (wrong_args(&args[0]), false);
+            }
             if store.get_value(&args[1]).is_some() {
                 resp_bulk(b"string")
             } else {
@@ -639,14 +654,18 @@ pub(crate) fn dispatch(
             }
         }
         b"APPEND" => {
-            if args.len() != 3 { return (wrong_args(&args[0]), false); }
+            if args.len() != 3 {
+                return (wrong_args(&args[0]), false);
+            }
             return match store.append_value(&args[1], &args[2]) {
                 Ok(len) => (resp_int(len), false),
                 Err(err) => (err, false),
             };
         }
         b"GETSET" => {
-            if args.len() != 3 { return (wrong_args(&args[0]), false); }
+            if args.len() != 3 {
+                return (wrong_args(&args[0]), false);
+            }
             let value = std::mem::take(&mut args[2]);
             return match store.get_and_set(&args[1], value) {
                 Ok(Some(old)) => (resp_bulk(&old), false),
@@ -655,7 +674,9 @@ pub(crate) fn dispatch(
             };
         }
         b"GETDEL" => {
-            if args.len() != 2 { return (wrong_args(&args[0]), false); }
+            if args.len() != 2 {
+                return (wrong_args(&args[0]), false);
+            }
             let parsed = store.parse_key(&args[1]);
             let now_opt = store.now_if_ttl();
             let mut shard = store.shards[parsed.shard_idx].write();
@@ -674,7 +695,9 @@ pub(crate) fn dispatch(
             }
         }
         b"GETEX" => {
-            if args.len() < 2 { return (wrong_args(&args[0]), false); }
+            if args.len() < 2 {
+                return (wrong_args(&args[0]), false);
+            }
             if args.len() > 2 {
                 return (resp_err("command not supported in sharded mode"), false);
             }
@@ -684,25 +707,36 @@ pub(crate) fn dispatch(
             }
         }
         b"DBSIZE" => {
-            if args.len() != 1 { return (wrong_args(&args[0]), false); }
+            if args.len() != 1 {
+                return (wrong_args(&args[0]), false);
+            }
             let now_opt = store.now_if_ttl();
             let mut total = 0usize;
             for shard_lock in &store.shards {
                 let shard = shard_lock.read();
                 total += match now_opt {
-                    Some(now) => shard.values().filter(|e| e.expiry.is_none_or(|d| now < d)).count(),
+                    Some(now) => shard
+                        .values()
+                        .filter(|e| e.expiry.is_none_or(|d| now < d))
+                        .count(),
                     None => shard.len(),
                 };
             }
             resp_int(total as i64)
         }
         b"SELECT" => {
-            if args.len() != 2 { return (wrong_args(&args[0]), false); }
+            if args.len() != 2 {
+                return (wrong_args(&args[0]), false);
+            }
             let idx = match parse_i64_arg(&args[1]) {
                 Ok(v) => v,
                 Err(err) => return (err, false),
             };
-            if idx == 0 { resp_ok() } else { resp_err("ERR DB index is out of range") }
+            if idx == 0 {
+                resp_ok()
+            } else {
+                resp_err("ERR DB index is out of range")
+            }
         }
         b"HELLO" | b"DEL" => resp_err("command not supported in sharded mode"),
 
@@ -722,7 +756,10 @@ mod tests {
     #[tokio::test]
     async fn set_get_roundtrip() {
         let store = ShardedDb::new(1024 * 1024, 8);
-        assert_eq!(&*(dispatch(&mut args(&["SET", "k", "v"]), &store).0), b"+OK\r\n");
+        assert_eq!(
+            &*(dispatch(&mut args(&["SET", "k", "v"]), &store).0),
+            b"+OK\r\n"
+        );
         assert_eq!(
             &*(dispatch(&mut args(&["GET", "k"]), &store).0),
             b"$1\r\nv\r\n"
@@ -767,9 +804,15 @@ mod tests {
     async fn incr_family_roundtrip() {
         let store = ShardedDb::new(1024 * 1024, 8);
         assert_eq!(&*(dispatch(&mut args(&["INCR", "n"]), &store).0), b":1\r\n");
-        assert_eq!(&*(dispatch(&mut args(&["INCRBY", "n", "5"]), &store).0), b":6\r\n");
+        assert_eq!(
+            &*(dispatch(&mut args(&["INCRBY", "n", "5"]), &store).0),
+            b":6\r\n"
+        );
         assert_eq!(&*(dispatch(&mut args(&["DECR", "n"]), &store).0), b":5\r\n");
-        assert_eq!(&*(dispatch(&mut args(&["DECRBY", "n", "2"]), &store).0), b":3\r\n");
+        assert_eq!(
+            &*(dispatch(&mut args(&["DECRBY", "n", "2"]), &store).0),
+            b":3\r\n"
+        );
     }
 
     #[tokio::test]
@@ -805,8 +848,10 @@ mod tests {
         let store = ShardedDb::new(1024 * 1024, 8);
         let s1 = Arc::clone(&store);
         let s2 = Arc::clone(&store);
-        let r1 = tokio::spawn(async move { dispatch(&mut args(&["SETNX", "racekey", "v1"]), &s1).0 });
-        let r2 = tokio::spawn(async move { dispatch(&mut args(&["SETNX", "racekey", "v2"]), &s2).0 });
+        let r1 =
+            tokio::spawn(async move { dispatch(&mut args(&["SETNX", "racekey", "v1"]), &s1).0 });
+        let r2 =
+            tokio::spawn(async move { dispatch(&mut args(&["SETNX", "racekey", "v2"]), &s2).0 });
         let (a, b) = tokio::join!(r1, r2);
         let wins: i32 = [a.unwrap(), b.unwrap()]
             .iter()
@@ -892,10 +937,7 @@ mod tests {
             b"$3\r\nval\r\n"
         );
         // Key is now gone
-        assert_eq!(
-            &*(dispatch(&mut args(&["GET", "k"]), &store).0),
-            b"$-1\r\n"
-        );
+        assert_eq!(&*(dispatch(&mut args(&["GET", "k"]), &store).0), b"$-1\r\n");
         // GETDEL on missing key returns null
         assert_eq!(
             &*(dispatch(&mut args(&["GETDEL", "nokey"]), &store).0),
@@ -906,17 +948,11 @@ mod tests {
     #[tokio::test]
     async fn dbsize_counts_keys() {
         let store = ShardedDb::new(1024 * 1024, 8);
-        assert_eq!(
-            &*(dispatch(&mut args(&["DBSIZE"]), &store).0),
-            b":0\r\n"
-        );
+        assert_eq!(&*(dispatch(&mut args(&["DBSIZE"]), &store).0), b":0\r\n");
         let _ = dispatch(&mut args(&["SET", "a", "1"]), &store);
         let _ = dispatch(&mut args(&["SET", "b", "2"]), &store);
         let _ = dispatch(&mut args(&["SET", "c", "3"]), &store);
-        assert_eq!(
-            &*(dispatch(&mut args(&["DBSIZE"]), &store).0),
-            b":3\r\n"
-        );
+        assert_eq!(&*(dispatch(&mut args(&["DBSIZE"]), &store).0), b":3\r\n");
     }
 
     #[tokio::test]
@@ -1115,9 +1151,6 @@ mod tests {
             b"$10\r\nnamespaced\r\n"
         );
         // DBSIZE should show 2 keys
-        assert_eq!(
-            &*(dispatch(&mut args(&["DBSIZE"]), &store).0),
-            b":2\r\n"
-        );
+        assert_eq!(&*(dispatch(&mut args(&["DBSIZE"]), &store).0), b":2\r\n");
     }
 }
