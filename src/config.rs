@@ -5,8 +5,12 @@ pub const DEFAULT_PERSIST_INTERVAL_SECS: u64 = 300; // 5 minutes
 pub const DEFAULT_MEMORY_CLAMP_LIMIT: usize = 70; // 70%
 pub const DEFAULT_MAX_CLIENTS: usize = 10_000;
 pub const DEFAULT_MAX_RESP_ARGS: usize = 1_024;
-pub const DEFAULT_MAX_RESP_BULK_LEN: usize = 16 * 1024 * 1024; // 16 MiB
-pub const DEFAULT_MAX_RESP_INLINE_LEN: usize = 64 * 1024; // 64 KiB
+pub const DEFAULT_MAX_RESP_BULK_LEN: usize = 16 * 1024 * 1024;
+pub const DEFAULT_MAX_RESP_INLINE_LEN: usize = 64 * 1024;
+pub const DEFAULT_MAX_RESP_CMD_BYTES: usize = 32 * 1024 * 1024;
+pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
+pub const DEFAULT_WRITE_TIMEOUT_SECS: u64 = 30;
+pub const DEFAULT_ENABLE_DEBUG: bool = false;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum EvictionPolicy {
@@ -92,10 +96,12 @@ pub struct Config {
     pub max_clients: usize,
     /// Maximum RESP array element count accepted per command.
     pub max_resp_args: usize,
-    /// Maximum RESP bulk-string byte length accepted.
     pub max_resp_bulk_len: usize,
-    /// Maximum RESP inline/header line byte length accepted.
     pub max_resp_inline_len: usize,
+    pub max_resp_cmd_bytes: usize,
+    pub idle_timeout_secs: u64,
+    pub write_timeout_secs: u64,
+    pub enable_debug: bool,
 }
 
 impl Default for Config {
@@ -121,6 +127,10 @@ impl Default for Config {
             max_resp_args: DEFAULT_MAX_RESP_ARGS,
             max_resp_bulk_len: DEFAULT_MAX_RESP_BULK_LEN,
             max_resp_inline_len: DEFAULT_MAX_RESP_INLINE_LEN,
+            max_resp_cmd_bytes: DEFAULT_MAX_RESP_CMD_BYTES,
+            idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS,
+            write_timeout_secs: DEFAULT_WRITE_TIMEOUT_SECS,
+            enable_debug: DEFAULT_ENABLE_DEBUG,
         }
     }
 }
@@ -166,6 +176,19 @@ impl Config {
             Self::env_parse("KVNS_MAX_RESP_INLINE_LEN", cfg.max_resp_inline_len, |v| {
                 *v > 0
             });
+        cfg.max_resp_cmd_bytes =
+            Self::env_parse("KVNS_MAX_RESP_CMD_BYTES", cfg.max_resp_cmd_bytes, |v| {
+                *v > 0
+            });
+        cfg.idle_timeout_secs =
+            Self::env_parse("KVNS_IDLE_TIMEOUT", cfg.idle_timeout_secs, |_| true);
+        cfg.write_timeout_secs =
+            Self::env_parse("KVNS_WRITE_TIMEOUT", cfg.write_timeout_secs, |_| true);
+        cfg.enable_debug = std::env::var("KVNS_ENABLE_DEBUG")
+            .ok()
+            .as_deref()
+            .and_then(Self::parse_bool)
+            .unwrap_or(cfg.enable_debug);
         Ok(cfg)
     }
 
@@ -205,12 +228,17 @@ impl Config {
             metrics_host: metrics_host
                 .map(|s| s.to_string())
                 .unwrap_or(defaults.metrics_host),
-            persist_path: persist_path.map(|s| s.to_string()),
+            persist_path: persist_path
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
             persist_interval_secs: persist_interval
-                .and_then(|s| s.parse().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|v| *v > 0)
                 .unwrap_or(defaults.persist_interval_secs),
             eviction_threshold: eviction_threshold
                 .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
                 .unwrap_or(defaults.eviction_threshold),
             eviction_policy,
             namespace_eviction_policies,
@@ -221,6 +249,10 @@ impl Config {
             max_resp_args: defaults.max_resp_args,
             max_resp_bulk_len: defaults.max_resp_bulk_len,
             max_resp_inline_len: defaults.max_resp_inline_len,
+            max_resp_cmd_bytes: defaults.max_resp_cmd_bytes,
+            idle_timeout_secs: defaults.idle_timeout_secs,
+            write_timeout_secs: defaults.write_timeout_secs,
+            enable_debug: defaults.enable_debug,
         })
     }
 
@@ -260,21 +292,52 @@ impl Config {
         Self::linux_total_memory_bytes().or_else(Self::sysctl_total_memory_bytes)
     }
 
+    fn parse_cgroup_memory_limit(raw: &str) -> Option<usize> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == "max" {
+            return None;
+        }
+        let val = trimmed.parse::<u64>().ok()?;
+        if val == 0 || val >= (1u64 << 60) {
+            return None;
+        }
+        usize::try_from(val).ok()
+    }
+
+    fn linux_cgroup_memory_bytes() -> Option<usize> {
+        if let Ok(raw) = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
+            && let Some(limit) = Self::parse_cgroup_memory_limit(&raw)
+        {
+            return Some(limit);
+        }
+        if let Ok(raw) = std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+            && let Some(limit) = Self::parse_cgroup_memory_limit(&raw)
+        {
+            return Some(limit);
+        }
+        None
+    }
+
     fn linux_total_memory_bytes() -> Option<usize> {
-        let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
-        let line = meminfo.lines().find(|line| line.starts_with("MemTotal:"))?;
-        let kilobytes = line.split_whitespace().nth(1)?.parse::<usize>().ok()?;
-        kilobytes.checked_mul(1024)
+        let host_mem = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|meminfo| {
+                let line = meminfo.lines().find(|line| line.starts_with("MemTotal:"))?;
+                let kilobytes = line.split_whitespace().nth(1)?.parse::<usize>().ok()?;
+                kilobytes.checked_mul(1024)
+            });
+        match (Self::linux_cgroup_memory_bytes(), host_mem) {
+            (Some(cg), Some(host)) => Some(cg.min(host)),
+            (Some(cg), None) => Some(cg),
+            (None, host) => host,
+        }
     }
 
     fn sysctl_total_memory_bytes() -> Option<usize> {
         use std::sync::OnceLock;
-        // Cache the result: forking sysctl on every call would be wasteful and
-        // blocks the calling thread.  This function is only called at startup,
-        // but the OnceLock protects against accidental future re-use.
         static CACHED: OnceLock<Option<usize>> = OnceLock::new();
         *CACHED.get_or_init(|| {
-            let output = std::process::Command::new("sysctl")
+            let output = std::process::Command::new("/usr/sbin/sysctl")
                 .args(["-n", "hw.memsize"])
                 .output()
                 .ok()?;
@@ -309,12 +372,20 @@ impl Config {
             .collect()
     }
 
+    fn format_host_port(host: &str, port: u16) -> String {
+        if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        }
+    }
+
     pub fn listen_addr(&self) -> String {
-        format!("{}:{}", self.host, self.port)
+        Self::format_host_port(&self.host, self.port)
     }
 
     pub fn metrics_listen_addr(&self) -> String {
-        format!("{}:{}", self.metrics_host, self.metrics_port)
+        Self::format_host_port(&self.metrics_host, self.metrics_port)
     }
 }
 
@@ -908,6 +979,71 @@ mod tests {
                 namespace: "cache".to_string(),
                 policy: "bogus".to_string(),
             }
+        );
+    }
+
+    #[test]
+    fn empty_persist_path_and_zero_persist_interval_handled_safely() {
+        let c = from_vars(
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("  "),
+            Some("0"),
+            None,
+            None,
+            None,
+        );
+        assert!(c.persist_path.is_none());
+        assert_eq!(c.persist_interval_secs, DEFAULT_PERSIST_INTERVAL_SECS);
+    }
+
+    #[test]
+    fn out_of_range_eviction_threshold_falls_back_to_default() {
+        for bad in ["-0.5", "1.5", "NaN", "inf"] {
+            let c = from_vars(
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(bad),
+                None,
+                None,
+            );
+            assert_eq!(c.eviction_threshold, 1.0);
+        }
+    }
+
+    #[test]
+    fn ipv6_hosts_are_bracketed_in_listen_addrs() {
+        let c = from_vars(
+            Some("6480"),
+            Some("::1"),
+            None,
+            Some("9090"),
+            Some("::"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(c.listen_addr(), "[::1]:6480");
+        assert_eq!(c.metrics_listen_addr(), "[::]:9090");
+    }
+
+    #[test]
+    fn parse_cgroup_memory_limit_handles_max_and_numeric() {
+        assert_eq!(Config::parse_cgroup_memory_limit("max\n"), None);
+        assert_eq!(Config::parse_cgroup_memory_limit("0\n"), None);
+        assert_eq!(
+            Config::parse_cgroup_memory_limit("536870912\n"),
+            Some(536_870_912)
         );
     }
 }

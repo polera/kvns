@@ -6,13 +6,40 @@ on:
       - "*"
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 jobs:
+  checks:
+    name: Test, Lint, and Audit
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust components and cargo-audit
+        run: |
+          set -euo pipefail
+          rustup component add clippy rustfmt
+          cargo install --locked cargo-audit
+
+      - name: Format check
+        run: cargo fmt -- --check
+
+      - name: Clippy
+        run: cargo clippy --tests -- -D warnings
+
+      - name: Test
+        run: cargo test
+
+      - name: Security audit
+        run: cargo audit
+
   build-macos-arm64:
     name: Build macOS ARM64
     runs-on: macos-14
+    needs:
+      - checks
 
     steps:
       - name: Checkout
@@ -45,6 +72,8 @@ jobs:
   build-cross:
     name: Build ${{ matrix.target }}
     runs-on: ubuntu-latest
+    needs:
+      - checks
     strategy:
       fail-fast: false
       matrix:
@@ -65,7 +94,9 @@ jobs:
         run: |
           set -euo pipefail
           ZIG_VERSION="0.13.0"
-          curl -L "https://ziglang.org/download/${ZIG_VERSION}/zig-linux-x86_64-${ZIG_VERSION}.tar.xz" -o zig.tar.xz
+          ZIG_SHA256="d45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea"
+          curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-linux-x86_64-${ZIG_VERSION}.tar.xz" -o zig.tar.xz
+          echo "${ZIG_SHA256}  zig.tar.xz" | sha256sum -c -
           tar -xf zig.tar.xz
           mv "zig-linux-x86_64-${ZIG_VERSION}" zig
 
@@ -118,6 +149,11 @@ jobs:
   podman:
     name: Build and Push Container Image
     runs-on: ubuntu-latest
+    needs:
+      - checks
+    permissions:
+      contents: read
+      packages: write
 
     steps:
       - name: Checkout
@@ -131,16 +167,19 @@ jobs:
 
       - name: Build and push image
         env:
+          GHCR_USER: ${{ github.actor }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
-          make podman-login-ghcr GHCR_USER="${GITHUB_ACTOR}" GHCR_TOKEN="${GHCR_TOKEN}"
+          make podman-login-ghcr
           make podman-push-ghcr GHCR_IMAGE="${IMAGE}" TAG="${GITHUB_REF_NAME}"
 
   release:
     name: Create GitHub Release
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     needs:
       - build-macos-arm64
       - build-cross

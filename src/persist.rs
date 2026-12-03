@@ -1,10 +1,11 @@
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
+use tokio::sync::watch;
 use tracing::{debug, error, info};
 
 use crate::store::{Db, Entry, Store, Value, ValueCell, ZEntry, ZSetData};
@@ -99,14 +100,24 @@ impl From<PersistedValue> for Value {
                 Value::Set(set)
             }
             PersistedValue::ZSet(entries) => {
-                let sorted: Vec<ZEntry> = entries
-                    .into_iter()
-                    .map(|e| ZEntry {
-                        score: e.score,
-                        member: e.member,
+                let mut index: HashMap<Vec<u8>, f64> = HashMap::new();
+                for e in entries {
+                    if !e.score.is_nan() {
+                        index.insert(e.member, e.score);
+                    }
+                }
+                let mut sorted: Vec<ZEntry> = index
+                    .iter()
+                    .map(|(member, &score)| ZEntry {
+                        score,
+                        member: member.clone(),
                     })
                     .collect();
-                let index = sorted.iter().map(|e| (e.member.clone(), e.score)).collect();
+                sorted.sort_by(|a, b| {
+                    a.score
+                        .total_cmp(&b.score)
+                        .then_with(|| a.member.cmp(&b.member))
+                });
                 Value::ZSet(ZSetData { sorted, index })
             }
         }
@@ -130,15 +141,13 @@ fn entry_to_persisted(entry: &Entry) -> PersistedEntry {
     }
 }
 
-/// Returns `None` for entries that have already expired.
 fn persisted_to_entry(p: PersistedEntry) -> Option<Entry> {
     let expiry = match p.expiry_unix_ms {
         None => None,
         Some(ms) => {
-            let target = SystemTime::UNIX_EPOCH + Duration::from_millis(ms);
-            // duration_since returns Err if target is in the past (already expired).
+            let target = SystemTime::UNIX_EPOCH.checked_add(Duration::from_millis(ms))?;
             let remaining = target.duration_since(SystemTime::now()).ok()?;
-            Some(Instant::now() + remaining)
+            Some(Instant::now().checked_add(remaining)?)
         }
     };
     Some(Entry {
@@ -165,34 +174,65 @@ fn persisted_db_from_entries(entries: &HashMap<String, HashMap<String, Entry>>) 
     }
 }
 
-/// Atomically serialise `entries` to `path` (write to `<path>.tmp`, then rename).
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn unique_temp_path(path: &Path) -> PathBuf {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("kvns"));
+    name.push(format!(".{}.{}.tmp", std::process::id(), seq));
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
+        _ => PathBuf::from(name),
+    }
+}
+
+fn sync_parent_dir(path: &Path) {
+    let dir_path = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    if let Ok(dir) = File::open(dir_path) {
+        let _ = dir.sync_all();
+    }
+}
+
 pub(crate) fn save_entries(
     entries: &HashMap<String, HashMap<String, Entry>>,
     path: &Path,
 ) -> io::Result<()> {
     let persisted = persisted_db_from_entries(entries);
 
-    // Ensure the parent directory exists.
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent)?;
     }
 
     let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&persisted)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
 
-    let tmp = path.with_extension("tmp");
-    let mut file = File::create(&tmp)?;
-    file.write_all(&bytes)?;
-    file.flush()?;
-    drop(file);
-    fs::rename(&tmp, path)?;
+    let tmp = unique_temp_path(path);
+    let write_res = (|| -> io::Result<()> {
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    sync_parent_dir(path);
     Ok(())
 }
 
-/// Deserialize a `Db` from `path`.  Expired entries are silently dropped.
-///
-/// Returns `Err` with `ErrorKind::NotFound` if the file does not exist, which
-/// callers can use to distinguish "first run" from genuine I/O errors.
 pub(crate) fn load(path: &Path, memory_limit: usize) -> io::Result<Db> {
     let bytes = fs::read(path)?;
     let persisted = rkyv::from_bytes::<PersistedDb, rkyv::rancor::Error>(&bytes)
@@ -209,41 +249,32 @@ pub(crate) fn load(path: &Path, memory_limit: usize) -> io::Result<Db> {
     Ok(db)
 }
 
-// ── Background flush task ─────────────────────────────────────────────────────
-
-pub(crate) async fn run_periodic_flush(store: Store, path: PathBuf, interval_secs: u64) {
+pub(crate) async fn run_periodic_flush(
+    store: Store,
+    path: PathBuf,
+    interval_secs: u64,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
     info!(
         path = %path.display(),
         interval_secs,
         "persistence flush task started"
     );
-    let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
-    ticker.tick().await; // skip the immediate first tick
+    let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs.max(1)));
+    ticker.tick().await;
     loop {
-        ticker.tick().await;
-        // Clone the raw entry map under the read lock (O(N) clone), then
-        // release the lock immediately.  The PersistedDb conversion, rkyv
-        // serialisation, and file I/O all run inside spawn_blocking with no
-        // lock held, keeping the async executor free.
+        tokio::select! {
+            _ = ticker.tick() => {}
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+        }
         let entries_clone = store.snapshot_entries();
         let flush_path = path.clone();
-        match tokio::task::spawn_blocking(move || {
-            let persisted = persisted_db_from_entries(&entries_clone);
-            let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&persisted)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-            if let Some(parent) = flush_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let tmp = flush_path.with_extension("tmp");
-            let mut file = File::create(&tmp)?;
-            file.write_all(&bytes)?;
-            file.flush()?;
-            drop(file);
-            fs::rename(&tmp, &flush_path)?;
-            Ok::<(), io::Error>(())
-        })
-        .await
-        {
+        match tokio::task::spawn_blocking(move || save_entries(&entries_clone, &flush_path)).await {
             Ok(Ok(())) => debug!(path = %path.display(), "flushed store to disk"),
             Ok(Err(e)) => {
                 error!(error = %e, path = %path.display(), "failed to flush store to disk")
@@ -489,5 +520,47 @@ mod tests {
         assert!((zset.sorted[0].score - 1.5).abs() < f64::EPSILON);
         assert_eq!(zset.sorted[0].member, b"a");
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn save_to_tmp_extension_path_uses_distinct_temp_file() {
+        let base = temp_path().with_extension("tmp");
+        let mut db = Db::new(DEFAULT_MEMORY_LIMIT);
+        db.put("default", "k", string_entry("v"));
+        save_entries(&db.entries, &base).expect("save to .tmp path should succeed");
+        let loaded = load(&base, DEFAULT_MEMORY_LIMIT).expect("load failed");
+        assert_eq!(
+            loaded
+                .entries
+                .get("default")
+                .and_then(|ns| ns.get("k"))
+                .and_then(|e| e.value.as_string()),
+            Some(b"v".as_slice())
+        );
+        let _ = fs::remove_file(&base);
+    }
+
+    #[test]
+    fn persisted_zset_sanitizes_nan_and_unsorted_entries() {
+        let p = PersistedValue::ZSet(vec![
+            PersistedZEntry {
+                score: 5.0,
+                member: b"b".to_vec(),
+            },
+            PersistedZEntry {
+                score: f64::NAN,
+                member: b"bad".to_vec(),
+            },
+            PersistedZEntry {
+                score: 1.0,
+                member: b"a".to_vec(),
+            },
+        ]);
+        let val = Value::from(p);
+        let zset = val.as_zset().unwrap();
+        assert_eq!(zset.len(), 2);
+        assert_eq!(zset.sorted[0].member, b"a");
+        assert_eq!(zset.sorted[1].member, b"b");
+        assert!(!zset.index.contains_key(b"bad".as_slice()));
     }
 }

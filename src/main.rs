@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use metrics_exporter_prometheus::PrometheusBuilder;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use tracing::{error, info, warn};
 
 // ── Shared helpers ───────────────────────────────────────────────────────────
@@ -75,9 +75,14 @@ fn install_metrics(config: &config::Config) {
     );
 }
 
-/// Build the backend (sharded or classic) and optionally return the classic store
-/// for persistence / EAR sweep.  Spawns background tasks onto the current tokio runtime.
-fn build_backend(config: &config::Config) -> (server::Backend, Option<store::Store>) {
+fn build_backend(
+    config: &config::Config,
+    shutdown_rx: watch::Receiver<bool>,
+) -> (
+    server::Backend,
+    Option<store::Store>,
+    Option<tokio::task::JoinHandle<()>>,
+) {
     if config.sharded_mode {
         if config.persist_path.is_some() {
             warn!("KVNS_PERSIST_PATH is ignored in sharded mode");
@@ -91,6 +96,7 @@ fn build_backend(config: &config::Config) -> (server::Backend, Option<store::Sto
                 config.memory_limit,
                 config.shard_count,
             )),
+            None,
             None,
         )
     } else {
@@ -113,17 +119,19 @@ fn build_backend(config: &config::Config) -> (server::Backend, Option<store::Sto
                     info!(path = %path, "no existing store file, starting fresh");
                 }
                 Err(e) => {
-                    warn!(error = %e, path = %path, "failed to load store from disk, starting fresh");
+                    error!(error = %e, path = %path, "failed to load store from disk, refusing to overwrite existing data");
+                    std::process::exit(1);
                 }
             }
         }
-        if let Some(ref path) = config.persist_path {
+        let flush_handle = config.persist_path.as_ref().map(|path| {
             tokio::spawn(persist::run_periodic_flush(
                 Arc::clone(&store),
                 PathBuf::from(path),
                 config.persist_interval_secs,
-            ));
-        }
+                shutdown_rx,
+            ))
+        });
         if config.eviction_policy == config::EvictionPolicy::ExpireAfterRead
             || config
                 .namespace_eviction_policies
@@ -132,7 +140,11 @@ fn build_backend(config: &config::Config) -> (server::Backend, Option<store::Sto
         {
             tokio::spawn(commands::run_ear_sweep(Arc::clone(&store)));
         }
-        (server::Backend::Classic(Arc::clone(&store)), Some(store))
+        (
+            server::Backend::Classic(Arc::clone(&store)),
+            Some(store),
+            flush_handle,
+        )
     }
 }
 
@@ -142,10 +154,17 @@ fn build_server_limits(config: &config::Config) -> server::ServerLimits {
             max_array_len: config.max_resp_args,
             max_bulk_len: config.max_resp_bulk_len,
             max_inline_len: config.max_resp_inline_len,
+            max_cmd_bytes: config.max_resp_cmd_bytes,
         },
+        idle_timeout: (config.idle_timeout_secs > 0)
+            .then(|| std::time::Duration::from_secs(config.idle_timeout_secs)),
+        write_timeout: (config.write_timeout_secs > 0)
+            .then(|| std::time::Duration::from_secs(config.write_timeout_secs)),
+        enable_debug: config.enable_debug,
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 async fn shutdown_flush(persist_path: Option<&String>, classic_store: Option<&store::Store>) {
     if let (Some(path), Some(store)) = (persist_path, classic_store) {
         info!(path = %path, "flushing store to disk on shutdown");
@@ -163,46 +182,38 @@ async fn shutdown_flush(persist_path: Option<&String>, classic_store: Option<&st
     }
 }
 
-// ── Linux entry point: thread-per-core io_uring ──────────────────────────────
-//
-// Each worker thread owns its own io_uring ring and a SO_REUSEPORT listener on
-// the same address. The kernel distributes incoming connections across rings,
-// so there is zero cross-thread coordination on the accept path.
 #[cfg(target_os = "linux")]
 fn main() {
     use tracing::debug;
     init_tracing();
 
     let config = load_config();
-    // Apply before anything constructs an Entry (including snapshot load).
     store::set_shared_values(config.shared_values);
     let addr = config.listen_addr();
 
-    // Number of worker threads = available hardware parallelism.
     let num_workers = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
 
-    // Everything else is set up inside tokio_uring::start on the first thread,
-    // then cloned into subsequent threads.  We use a channel to hand the
-    // constructed shared state to the worker threads.
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
     let (tx, rx) = std::sync::mpsc::sync_channel::<(
         server::Backend,
         pubsub::PubSubHub,
         Arc<Semaphore>,
         server::ServerLimits,
-        Option<store::Store>,
-        Option<String>,
+        watch::Receiver<bool>,
     )>(0);
 
-    // Thread 0: build shared state, then run the accept loop.
     let addr0 = addr.clone();
     let config0 = config.clone();
     let tx_clone = tx.clone();
+    let shutdown_rx0 = shutdown_rx.clone();
     let t0 = std::thread::spawn(move || {
         tokio_uring::start(async move {
             install_metrics(&config0);
-            let (backend, classic_store) = build_backend(&config0);
+            let (backend, classic_store, flush_handle) =
+                build_backend(&config0, shutdown_rx0.clone());
 
             let hub = pubsub::new_hub();
             let max_clients = config0.max_clients.max(1);
@@ -210,15 +221,13 @@ fn main() {
             let limits = build_server_limits(&config0);
             let persist_path = config0.persist_path.clone();
 
-            // Distribute shared state to worker threads (num_workers - 1 times).
             for _ in 1..num_workers {
                 let _ = tx_clone.send((
                     backend.clone(),
                     hub.clone(),
                     Arc::clone(&client_limiter),
                     limits,
-                    classic_store.as_ref().map(Arc::clone),
-                    persist_path.clone(),
+                    shutdown_rx0.clone(),
                 ));
             }
             drop(tx_clone);
@@ -269,48 +278,62 @@ fn main() {
                 }
             }
 
-            shutdown_flush(persist_path.as_ref(), classic_store.as_ref()).await;
-        });
+            let _ = shutdown_tx.send(true);
+            if let Some(handle) = flush_handle {
+                let _ = handle.await;
+            }
+            (persist_path, classic_store)
+        })
     });
 
-    // Worker threads 1..N: wait for shared state then run their own accept loops.
-    let worker_handles: Vec<_> = (1..num_workers).map(|_| {
-        let state = rx.recv().expect("state channel closed unexpectedly");
-        let addr_w = addr.clone();
-        std::thread::spawn(move || {
-            let (backend, hub, client_limiter, limits, _classic_store, _persist_path) = state;
-            tokio_uring::start(async move {
-                let listener = uring_server::make_listener(&addr_w).expect("failed to bind");
-                let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("failed to install SIGTERM handler");
-                loop {
-                    tokio::select! {
-                        result = listener.accept() => {
-                            match result {
-                                Ok((stream, _peer)) => {
-                                    let permit = match Arc::clone(&client_limiter).try_acquire_owned() {
-                                        Ok(p) => p,
-                                        Err(_) => continue,
-                                    };
-                                    tokio_uring::spawn(uring_server::handle_connection(stream, backend.clone(), limits, permit, hub.clone()));
+    let worker_handles: Vec<_> = (1..num_workers)
+        .map(|_| {
+            let state = rx.recv().expect("state channel closed unexpectedly");
+            let addr_w = addr.clone();
+            std::thread::spawn(move || {
+                let (backend, hub, client_limiter, limits, mut shutdown_rx_w) = state;
+                tokio_uring::start(async move {
+                    let listener = uring_server::make_listener(&addr_w).expect("failed to bind");
+                    loop {
+                        tokio::select! {
+                            result = listener.accept() => {
+                                match result {
+                                    Ok((stream, _peer)) => {
+                                        let permit = match Arc::clone(&client_limiter).try_acquire_owned() {
+                                            Ok(p) => p,
+                                            Err(_) => continue,
+                                        };
+                                        tokio_uring::spawn(uring_server::handle_connection(stream, backend.clone(), limits, permit, hub.clone()));
+                                    }
+                                    Err(e) => error!(?e, "worker accept error"),
                                 }
-                                Err(e) => { error!(?e, "worker accept error"); break; }
+                            }
+                            _ = shutdown_rx_w.changed() => {
+                                if *shutdown_rx_w.borrow() {
+                                    break;
+                                }
                             }
                         }
-                        _ = tokio::signal::ctrl_c() => break,
-                        _ = sigterm.recv() => break,
                     }
-                }
-            });
+                });
+            })
         })
-    }).collect();
+        .collect();
 
-    t0.join().ok();
+    let flush_state = t0.join().ok();
     for h in worker_handles {
         h.join().ok();
     }
+    if let Some((Some(path), Some(store))) = flush_state {
+        info!(path = %path, "flushing store to disk on shutdown");
+        let snapshot = store.snapshot_entries();
+        match persist::save_entries(&snapshot, &PathBuf::from(&path)) {
+            Ok(()) => info!(path = %path, "store flushed to disk"),
+            Err(e) => error!(error = %e, path = %path, "failed to flush store to disk on shutdown"),
+        }
+    }
 }
 
-// ── Non-Linux entry point: existing tokio + epoll path ───────────────────────
 #[cfg(not(target_os = "linux"))]
 #[tokio::main]
 async fn main() {
@@ -320,10 +343,10 @@ async fn main() {
     init_tracing();
 
     let config = load_config();
-    // Apply before anything constructs an Entry (including snapshot load).
     store::set_shared_values(config.shared_values);
     install_metrics(&config);
-    let (backend, classic_store) = build_backend(&config);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (backend, classic_store, flush_handle) = build_backend(&config, shutdown_rx);
 
     let hub = pubsub::new_hub();
     let addr = config.listen_addr();
@@ -399,5 +422,9 @@ async fn main() {
         }
     }
 
+    let _ = shutdown_tx.send(true);
+    if let Some(handle) = flush_handle {
+        let _ = handle.await;
+    }
     shutdown_flush(config.persist_path.as_ref(), classic_store.as_ref()).await;
 }

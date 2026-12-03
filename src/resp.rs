@@ -1,18 +1,19 @@
 use std::borrow::Cow;
 
-#[cfg(any(not(target_os = "linux"), test))]
+#[cfg(test)]
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt};
 
 use crate::config::{
-    DEFAULT_MAX_RESP_ARGS, DEFAULT_MAX_RESP_BULK_LEN, DEFAULT_MAX_RESP_INLINE_LEN,
+    DEFAULT_MAX_RESP_ARGS, DEFAULT_MAX_RESP_BULK_LEN, DEFAULT_MAX_RESP_CMD_BYTES,
+    DEFAULT_MAX_RESP_INLINE_LEN,
 };
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RespLimits {
     pub max_array_len: usize,
     pub max_bulk_len: usize,
-    #[allow(dead_code)]
     pub max_inline_len: usize,
+    pub max_cmd_bytes: usize,
 }
 
 impl Default for RespLimits {
@@ -21,7 +22,67 @@ impl Default for RespLimits {
             max_array_len: DEFAULT_MAX_RESP_ARGS,
             max_bulk_len: DEFAULT_MAX_RESP_BULK_LEN,
             max_inline_len: DEFAULT_MAX_RESP_INLINE_LEN,
+            max_cmd_bytes: DEFAULT_MAX_RESP_CMD_BYTES,
         }
+    }
+}
+
+const MAX_RETAINED_SLOT_CAP: usize = 64 * 1024;
+const MAX_RETAINED_SLOTS: usize = 64;
+
+pub(crate) struct ArgBuf {
+    slots: Vec<Vec<u8>>,
+    len: usize,
+}
+
+impl ArgBuf {
+    pub(crate) fn with_capacity(cap: usize) -> Self {
+        Self {
+            slots: Vec::with_capacity(cap),
+            len: 0,
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        for slot in &mut self.slots[..self.len] {
+            if slot.capacity() > MAX_RETAINED_SLOT_CAP {
+                *slot = Vec::new();
+            } else {
+                slot.clear();
+            }
+        }
+        if self.slots.len() > MAX_RETAINED_SLOTS {
+            self.slots.truncate(MAX_RETAINED_SLOTS);
+        }
+        self.len = 0;
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub(crate) fn as_slice(&self) -> &[Vec<u8>] {
+        &self.slots[..self.len]
+    }
+
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [Vec<u8>] {
+        &mut self.slots[..self.len]
+    }
+
+    fn set_slot(&mut self, idx: usize, data: &[u8]) {
+        if idx < self.slots.len() {
+            self.slots[idx].clear();
+            self.slots[idx].extend_from_slice(data);
+        } else {
+            self.slots.push(data.to_vec());
+        }
+        if idx >= self.len {
+            self.len = idx + 1;
+        }
+    }
+
+    fn set_len(&mut self, len: usize) {
+        self.len = len;
     }
 }
 
@@ -29,13 +90,13 @@ fn invalid_data(msg: &'static str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, msg)
 }
 
-#[cfg(any(not(target_os = "linux"), test))]
+#[cfg(test)]
 fn parse_i64(bytes: &[u8], err_msg: &'static str) -> std::io::Result<i64> {
     let s = std::str::from_utf8(bytes).map_err(|_| invalid_data(err_msg))?;
     s.parse::<i64>().map_err(|_| invalid_data(err_msg))
 }
 
-#[cfg(any(not(target_os = "linux"), test))]
+#[cfg(test)]
 fn parse_bulk_len(hdr: &[u8]) -> std::io::Result<i64> {
     let body = hdr
         .strip_prefix(b"$")
@@ -43,7 +104,7 @@ fn parse_bulk_len(hdr: &[u8]) -> std::io::Result<i64> {
     parse_i64(body, "bad len")
 }
 
-#[cfg(any(not(target_os = "linux"), test))]
+#[cfg(test)]
 async fn read_resp_line<'a, R: AsyncBufRead + Unpin>(
     reader: &mut R,
     buf: &'a mut Vec<u8>,
@@ -95,7 +156,7 @@ async fn read_resp_line<'a, R: AsyncBufRead + Unpin>(
 /// `out` is cleared and refilled on every call; inner `Vec<u8>` allocations are
 /// reused across calls (the same `out` should be passed on every iteration of
 /// the connection loop).
-#[cfg(any(not(target_os = "linux"), test))]
+#[cfg(test)]
 pub(crate) async fn parse_resp_with_limits<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     limits: RespLimits,
@@ -108,73 +169,39 @@ pub(crate) async fn parse_resp_with_limits<R: AsyncBufRead + Unpin>(
     };
     out.clear();
     if trimmed.is_empty() {
-        return Ok(true); // empty args — caller checks out.is_empty()
+        return Ok(true);
     }
 
     let first = trimmed.first().copied().unwrap_or(0);
     let rest = &trimmed[1..];
 
     match first {
-        // ── RESP2 / RESP3 array ─────────────────────────────────────────────
         b'*' => {
             let count = parse_i64(rest, "bad count")?;
             if count < 0 {
-                return Ok(true); // null array → empty out
+                return Ok(true);
             }
             let count = usize::try_from(count).map_err(|_| invalid_data("bad count"))?;
             if count > limits.max_array_len {
                 return Err(invalid_data("too many bulk strings"));
             }
-            let mut hdr = Vec::new();
-            for i in 0..count {
-                let Some(hdr_line) =
-                    read_resp_line(reader, &mut hdr, limits.max_inline_len).await?
-                else {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "unexpected EOF",
-                    ));
-                };
-                let len = parse_bulk_len(hdr_line)?;
-                if len < 0 {
-                    reuse_slot(out, i, b"");
-                } else {
-                    let len = usize::try_from(len).map_err(|_| invalid_data("bad len"))?;
-                    if len > limits.max_bulk_len {
-                        return Err(invalid_data("bulk string too large"));
-                    }
-                    let slot = reuse_slot_uninit(out, i, len);
-                    reader.read_exact(slot).await?;
-                    let mut crlf = [0u8; 2];
-                    reader.read_exact(&mut crlf).await?;
-                }
-            }
+            read_bulk_strings_into(reader, count, limits, out).await?;
             Ok(true)
         }
-
-        // ── RESP3 null ──────────────────────────────────────────────────────
-        b'_' => Ok(true), // empty out
-
-        // ── RESP3 boolean ───────────────────────────────────────────────────
+        b'_' => Ok(true),
         b'#' => {
             let val = if rest == b"t" { b"1" as &[u8] } else { b"0" };
             reuse_slot(out, 0, val);
             Ok(true)
         }
-
-        // ── RESP3 double ────────────────────────────────────────────────────
         b',' => {
             reuse_slot(out, 0, rest);
             Ok(true)
         }
-
-        // ── RESP3 big number ────────────────────────────────────────────────
         b'(' => {
             reuse_slot(out, 0, rest);
             Ok(true)
         }
-
-        // ── RESP3 set type (~N) — treat like array ──────────────────────────
         b'~' => {
             let count = parse_i64(rest, "bad count")?;
             if count < 0 {
@@ -187,8 +214,6 @@ pub(crate) async fn parse_resp_with_limits<R: AsyncBufRead + Unpin>(
             read_bulk_strings_into(reader, count, limits, out).await?;
             Ok(true)
         }
-
-        // ── RESP3 map type (%N) — read 2N bulk strings ──────────────────────
         b'%' => {
             let count = parse_i64(rest, "bad count")?;
             if count < 0 {
@@ -204,16 +229,17 @@ pub(crate) async fn parse_resp_with_limits<R: AsyncBufRead + Unpin>(
             read_bulk_strings_into(reader, count, limits, out).await?;
             Ok(true)
         }
-
-        // ── Inline command ──────────────────────────────────────────────────
         _ => {
+            if trimmed.len() > limits.max_cmd_bytes {
+                return Err(invalid_data("command too large"));
+            }
             split_inline_command_into(trimmed, limits.max_array_len, out)?;
             Ok(true)
         }
     }
 }
 
-/// Write `data` into slot `idx` of `out`, reusing the existing allocation if present.
+#[cfg(test)]
 fn reuse_slot(out: &mut Vec<Vec<u8>>, idx: usize, data: &[u8]) {
     if idx < out.len() {
         out[idx].clear();
@@ -223,9 +249,7 @@ fn reuse_slot(out: &mut Vec<Vec<u8>>, idx: usize, data: &[u8]) {
     }
 }
 
-/// Resize slot `idx` of `out` to exactly `len` bytes and return a mutable reference.
-/// Reuses the existing Vec allocation when capacity allows.
-#[cfg(any(not(target_os = "linux"), test))]
+#[cfg(test)]
 fn reuse_slot_uninit(out: &mut Vec<Vec<u8>>, idx: usize, len: usize) -> &mut [u8] {
     if idx < out.len() {
         let slot = &mut out[idx];
@@ -238,8 +262,7 @@ fn reuse_slot_uninit(out: &mut Vec<Vec<u8>>, idx: usize, len: usize) -> &mut [u8
     }
 }
 
-/// Read exactly `n` RESP bulk strings into `out` (reusing existing slots).
-#[cfg(any(not(target_os = "linux"), test))]
+#[cfg(test)]
 async fn read_bulk_strings_into<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     n: usize,
@@ -247,6 +270,7 @@ async fn read_bulk_strings_into<R: AsyncBufRead + Unpin>(
     out: &mut Vec<Vec<u8>>,
 ) -> std::io::Result<()> {
     let mut hdr = Vec::new();
+    let mut total_bytes = 0usize;
     for i in 0..n {
         let Some(hdr_line) = read_resp_line(reader, &mut hdr, limits.max_inline_len).await? else {
             return Err(std::io::Error::new(
@@ -262,15 +286,23 @@ async fn read_bulk_strings_into<R: AsyncBufRead + Unpin>(
             if len > limits.max_bulk_len {
                 return Err(invalid_data("bulk string too large"));
             }
+            total_bytes = total_bytes.saturating_add(len);
+            if total_bytes > limits.max_cmd_bytes {
+                return Err(invalid_data("command too large"));
+            }
             let slot = reuse_slot_uninit(out, i, len);
             reader.read_exact(slot).await?;
             let mut crlf = [0u8; 2];
             reader.read_exact(&mut crlf).await?;
+            if crlf != *b"\r\n" {
+                return Err(invalid_data("expected CRLF"));
+            }
         }
     }
     Ok(())
 }
 
+#[cfg(test)]
 fn split_inline_command_into(
     line: &[u8],
     max_args: usize,
@@ -299,6 +331,34 @@ fn split_inline_command_into(
     Ok(())
 }
 
+fn split_inline_command_into_argbuf(
+    line: &[u8],
+    max_args: usize,
+    out: &mut ArgBuf,
+) -> std::io::Result<()> {
+    let mut i = 0usize;
+    let mut idx = 0usize;
+    while i < line.len() {
+        while i < line.len() && line[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= line.len() {
+            break;
+        }
+        if idx >= max_args {
+            return Err(invalid_data("too many inline arguments"));
+        }
+        let start = i;
+        while i < line.len() && !line[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        out.set_slot(idx, &line[start..i]);
+        idx += 1;
+    }
+    out.set_len(idx);
+    Ok(())
+}
+
 // ── RESP2 response builders ───────────────────────────────────────────────────
 
 pub(crate) fn resp_ok() -> Cow<'static, [u8]> {
@@ -323,7 +383,17 @@ pub(crate) fn resp_usize(n: usize) -> Cow<'static, [u8]> {
     resp_int(i64::try_from(n).unwrap_or(i64::MAX))
 }
 pub(crate) fn resp_err(msg: &str) -> Cow<'static, [u8]> {
-    Cow::Owned(format!("-ERR {msg}\r\n").into_bytes())
+    let mut out = Vec::with_capacity(msg.len() + 7);
+    out.extend_from_slice(b"-ERR ");
+    for b in msg.bytes() {
+        out.push(if matches!(b, b'\r' | b'\n' | b'\0') {
+            b' '
+        } else {
+            b
+        });
+    }
+    out.extend_from_slice(b"\r\n");
+    Cow::Owned(out)
 }
 pub(crate) fn resp_wrongtype() -> Cow<'static, [u8]> {
     Cow::Borrowed(b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
@@ -432,9 +502,10 @@ pub(crate) fn resp_null_array() -> Cow<'static, [u8]> {
 }
 
 pub(crate) fn wrong_args(cmd: &[u8]) -> Cow<'static, [u8]> {
+    let truncated = &cmd[..cmd.len().min(64)];
     resp_err(&format!(
         "wrong number of arguments for {}",
-        String::from_utf8_lossy(cmd)
+        String::from_utf8_lossy(truncated)
     ))
 }
 
@@ -534,35 +605,38 @@ pub(crate) fn resp_push(items: &[Vec<u8>]) -> Cow<'static, [u8]> {
 // The helpers below are used exclusively from `uring_server` (Linux). The
 // `allow(dead_code)` on each prevents warnings on non-Linux builds.
 
-/// Scan forward for a `\n` (bare or `\r\n`) and return (line_without_terminator, bytes_consumed).
-#[allow(dead_code)]
-fn sync_read_line(buf: &[u8]) -> Option<(&[u8], usize)> {
-    let pos = buf.iter().position(|&b| b == b'\n')?;
-    let consumed = pos + 1;
-    let line = &buf[..pos];
-    let line = line.strip_suffix(b"\r").unwrap_or(line);
-    Some((line, consumed))
+fn sync_read_line(buf: &[u8], max_line_len: usize) -> std::io::Result<Option<(&[u8], usize)>> {
+    let limit = max_line_len.saturating_add(2);
+    let search_len = buf.len().min(limit);
+    if let Some(pos) = buf[..search_len].iter().position(|&b| b == b'\n') {
+        let consumed = pos + 1;
+        let line = &buf[..pos];
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.len() > max_line_len {
+            return Err(invalid_data("line too long"));
+        }
+        return Ok(Some((line, consumed)));
+    }
+    if buf.len() >= limit {
+        return Err(invalid_data("line too long"));
+    }
+    Ok(None)
 }
 
-#[allow(dead_code)]
 fn sync_parse_i64(bytes: &[u8]) -> Option<i64> {
-    // No trim — RESP does not allow trailing whitespace in length fields.
-    // Matches the behaviour of the async parse_i64() path.
     std::str::from_utf8(bytes).ok()?.parse().ok()
 }
 
-/// Read `n` bulk strings from `buf[pos..]`, filling `out` slots.
-/// Returns the updated absolute position on success, or `Ok(None)` on incomplete data.
-#[allow(dead_code)]
 fn sync_read_bulks(
     buf: &[u8],
     mut pos: usize,
     n: usize,
-    max_bulk_len: usize,
-    out: &mut Vec<Vec<u8>>,
+    limits: RespLimits,
+    out: &mut ArgBuf,
 ) -> std::io::Result<Option<usize>> {
+    let mut total_bytes = 0usize;
     for i in 0..n {
-        let Some((hdr, hdr_consumed)) = sync_read_line(&buf[pos..]) else {
+        let Some((hdr, hdr_consumed)) = sync_read_line(&buf[pos..], limits.max_inline_len)? else {
             return Ok(None);
         };
         if hdr.first().copied() != Some(b'$') {
@@ -571,36 +645,41 @@ fn sync_read_bulks(
         let len = sync_parse_i64(&hdr[1..]).ok_or_else(|| invalid_data("bad len"))?;
         pos += hdr_consumed;
         if len < 0 {
-            reuse_slot(out, i, b"");
+            out.set_slot(i, b"");
         } else {
-            let len = len as usize;
-            if len > max_bulk_len {
+            let len = usize::try_from(len).map_err(|_| invalid_data("bad len"))?;
+            if len > limits.max_bulk_len {
                 return Err(invalid_data("bulk string too large"));
             }
-            if buf.len() < pos + len + 2 {
-                return Ok(None); // data + \r\n not yet buffered
+            total_bytes = total_bytes.saturating_add(len);
+            if total_bytes > limits.max_cmd_bytes {
+                return Err(invalid_data("command too large"));
             }
-            reuse_slot(out, i, &buf[pos..pos + len]);
-            pos += len + 2;
+            let end = pos
+                .checked_add(len)
+                .and_then(|v| v.checked_add(2))
+                .ok_or_else(|| invalid_data("bulk string too large"))?;
+            if buf.len() < end {
+                return Ok(None);
+            }
+            if &buf[pos + len..end] != b"\r\n" {
+                return Err(invalid_data("expected CRLF"));
+            }
+            out.set_slot(i, &buf[pos..pos + len]);
+            pos = end;
         }
     }
-    out.truncate(n);
+    out.set_len(n);
     Ok(Some(pos))
 }
 
-/// Parse one RESP command from `buf` into `out`, reusing existing slot capacity.
-///
-/// Returns `Ok(Some(n))` — `n` bytes consumed, `out` holds the args.
-/// Returns `Ok(None)` — incomplete frame; caller should buffer more data and retry.
-/// Returns `Err(_)` — protocol error; caller should close the connection.
-#[allow(dead_code)]
 pub(crate) fn parse_resp_sync(
     buf: &[u8],
     limits: RespLimits,
-    out: &mut Vec<Vec<u8>>,
+    out: &mut ArgBuf,
 ) -> std::io::Result<Option<usize>> {
-    out.clear();
-    let Some((line, after_line)) = sync_read_line(buf) else {
+    out.reset();
+    let Some((line, after_line)) = sync_read_line(buf, limits.max_inline_len)? else {
         return Ok(None);
     };
 
@@ -608,22 +687,22 @@ pub(crate) fn parse_resp_sync(
         b'*' => {
             let count = sync_parse_i64(&line[1..]).ok_or_else(|| invalid_data("bad count"))?;
             if count < 0 {
-                return Ok(Some(after_line)); // null array → empty out
+                return Ok(Some(after_line));
             }
-            let count = count as usize;
+            let count = usize::try_from(count).map_err(|_| invalid_data("bad count"))?;
             if count > limits.max_array_len {
                 return Err(invalid_data("too many bulk strings"));
             }
-            sync_read_bulks(buf, after_line, count, limits.max_bulk_len, out)
+            sync_read_bulks(buf, after_line, count, limits, out)
         }
-        0 => Ok(Some(after_line)),    // empty line → empty out
-        b'_' => Ok(Some(after_line)), // RESP3 null → empty out
+        0 => Ok(Some(after_line)),
+        b'_' => Ok(Some(after_line)),
         b'#' => {
-            reuse_slot(out, 0, if line == b"#t" { b"1" } else { b"0" });
+            out.set_slot(0, if line == b"#t" { b"1" } else { b"0" });
             Ok(Some(after_line))
         }
         b',' | b'(' => {
-            reuse_slot(out, 0, &line[1..]);
+            out.set_slot(0, &line[1..]);
             Ok(Some(after_line))
         }
         b'~' => {
@@ -631,29 +710,31 @@ pub(crate) fn parse_resp_sync(
             if count < 0 {
                 return Err(invalid_data("bad count"));
             }
-            let count = count as usize;
+            let count = usize::try_from(count).map_err(|_| invalid_data("bad count"))?;
             if count > limits.max_array_len {
                 return Err(invalid_data("too many bulk strings"));
             }
-            sync_read_bulks(buf, after_line, count, limits.max_bulk_len, out)
+            sync_read_bulks(buf, after_line, count, limits, out)
         }
         b'%' => {
             let count = sync_parse_i64(&line[1..]).ok_or_else(|| invalid_data("bad count"))?;
             if count < 0 {
                 return Err(invalid_data("bad count"));
             }
-            let count = count as usize;
+            let count = usize::try_from(count).map_err(|_| invalid_data("bad count"))?;
             if count > limits.max_array_len / 2 {
                 return Err(invalid_data("too many bulk strings"));
             }
             let count = count
                 .checked_mul(2)
                 .ok_or_else(|| invalid_data("bad count"))?;
-            sync_read_bulks(buf, after_line, count, limits.max_bulk_len, out)
+            sync_read_bulks(buf, after_line, count, limits, out)
         }
         _ => {
-            // Inline command
-            split_inline_command_into(line, limits.max_array_len, out)?;
+            if line.len() > limits.max_cmd_bytes {
+                return Err(invalid_data("command too large"));
+            }
+            split_inline_command_into_argbuf(line, limits.max_array_len, out)?;
             Ok(Some(after_line))
         }
     }
@@ -1114,26 +1195,36 @@ mod tests {
 
     #[test]
     fn test_sync_read_line_crlf() {
-        let (line, consumed) = sync_read_line(b"hello\r\n").unwrap();
+        let (line, consumed) = sync_read_line(b"hello\r\n", DEFAULT_MAX_RESP_INLINE_LEN)
+            .unwrap()
+            .unwrap();
         assert_eq!(line, b"hello");
         assert_eq!(consumed, 7);
     }
 
     #[test]
     fn test_sync_read_line_lf_only() {
-        let (line, consumed) = sync_read_line(b"hello\n").unwrap();
+        let (line, consumed) = sync_read_line(b"hello\n", DEFAULT_MAX_RESP_INLINE_LEN)
+            .unwrap()
+            .unwrap();
         assert_eq!(line, b"hello");
         assert_eq!(consumed, 6);
     }
 
     #[test]
     fn test_sync_read_line_no_newline() {
-        assert!(sync_read_line(b"hello").is_none());
+        assert!(
+            sync_read_line(b"hello", DEFAULT_MAX_RESP_INLINE_LEN)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
     fn test_sync_read_line_empty() {
-        let (line, consumed) = sync_read_line(b"\r\n").unwrap();
+        let (line, consumed) = sync_read_line(b"\r\n", DEFAULT_MAX_RESP_INLINE_LEN)
+            .unwrap()
+            .unwrap();
         assert_eq!(line, b"");
         assert_eq!(consumed, 2);
     }
@@ -1157,30 +1248,54 @@ mod tests {
     #[test]
     fn test_parse_resp_sync_array_command() {
         let data = b"*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n$3\r\nbar\r\n";
-        let mut out = Vec::new();
+        let mut out = ArgBuf::with_capacity(8);
         let consumed = parse_resp_sync(data, RespLimits::default(), &mut out)
             .unwrap()
             .unwrap();
         assert_eq!(consumed, data.len());
-        assert_eq!(out, vec![b"SET", b"foo", b"bar"]);
+        assert_eq!(out.as_slice(), vec![b"SET", b"foo", b"bar"]);
+    }
+
+    #[test]
+    fn test_parse_resp_sync_reuses_inner_slot_allocations() {
+        let mut out = ArgBuf::with_capacity(8);
+        parse_resp_sync(
+            b"*2\r\n$3\r\nGET\r\n$6\r\nmykey1\r\n",
+            RespLimits::default(),
+            &mut out,
+        )
+        .unwrap()
+        .unwrap();
+        let ptr0 = out.as_slice()[0].as_ptr();
+        let ptr1 = out.as_slice()[1].as_ptr();
+
+        parse_resp_sync(
+            b"*2\r\n$3\r\nGET\r\n$6\r\nmykey2\r\n",
+            RespLimits::default(),
+            &mut out,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(out.as_slice()[0].as_ptr(), ptr0);
+        assert_eq!(out.as_slice()[1].as_ptr(), ptr1);
+        assert_eq!(out.as_slice()[1], b"mykey2");
     }
 
     #[test]
     fn test_parse_resp_sync_inline() {
         let data = b"PING\r\n";
-        let mut out = Vec::new();
+        let mut out = ArgBuf::with_capacity(8);
         let consumed = parse_resp_sync(data, RespLimits::default(), &mut out)
             .unwrap()
             .unwrap();
         assert_eq!(consumed, data.len());
-        assert_eq!(out, vec![b"PING"]);
+        assert_eq!(out.as_slice(), vec![b"PING"]);
     }
 
     #[test]
     fn test_parse_resp_sync_incomplete() {
-        // Only partial array header, no bulk strings yet
         let data = b"*3\r\n$3\r\nSET\r\n";
-        let mut out = Vec::new();
+        let mut out = ArgBuf::with_capacity(8);
         let result = parse_resp_sync(data, RespLimits::default(), &mut out).unwrap();
         assert!(result.is_none());
     }
@@ -1188,7 +1303,7 @@ mod tests {
     #[test]
     fn test_parse_resp_sync_incomplete_no_newline() {
         let data = b"PING";
-        let mut out = Vec::new();
+        let mut out = ArgBuf::with_capacity(8);
         let result = parse_resp_sync(data, RespLimits::default(), &mut out).unwrap();
         assert!(result.is_none());
     }
@@ -1196,7 +1311,7 @@ mod tests {
     #[test]
     fn test_parse_resp_sync_resp3_null() {
         let data = b"_\r\n";
-        let mut out = Vec::new();
+        let mut out = ArgBuf::with_capacity(8);
         let consumed = parse_resp_sync(data, RespLimits::default(), &mut out)
             .unwrap()
             .unwrap();
@@ -1207,67 +1322,67 @@ mod tests {
     #[test]
     fn test_parse_resp_sync_resp3_bool_true() {
         let data = b"#t\r\n";
-        let mut out = Vec::new();
+        let mut out = ArgBuf::with_capacity(8);
         let consumed = parse_resp_sync(data, RespLimits::default(), &mut out)
             .unwrap()
             .unwrap();
         assert_eq!(consumed, data.len());
-        assert_eq!(out, vec![b"1"]);
+        assert_eq!(out.as_slice(), vec![b"1"]);
     }
 
     #[test]
     fn test_parse_resp_sync_resp3_bool_false() {
         let data = b"#f\r\n";
-        let mut out = Vec::new();
+        let mut out = ArgBuf::with_capacity(8);
         let consumed = parse_resp_sync(data, RespLimits::default(), &mut out)
             .unwrap()
             .unwrap();
         assert_eq!(consumed, data.len());
-        assert_eq!(out, vec![b"0"]);
+        assert_eq!(out.as_slice(), vec![b"0"]);
     }
 
     #[test]
     fn test_parse_resp_sync_resp3_double() {
         let data = b",3.14\r\n";
-        let mut out = Vec::new();
+        let mut out = ArgBuf::with_capacity(8);
         let consumed = parse_resp_sync(data, RespLimits::default(), &mut out)
             .unwrap()
             .unwrap();
         assert_eq!(consumed, data.len());
-        assert_eq!(out, vec![b"3.14"]);
+        assert_eq!(out.as_slice(), vec![b"3.14"]);
     }
 
     #[test]
     fn test_parse_resp_sync_resp3_big_number() {
         let data = b"(42\r\n";
-        let mut out = Vec::new();
+        let mut out = ArgBuf::with_capacity(8);
         let consumed = parse_resp_sync(data, RespLimits::default(), &mut out)
             .unwrap()
             .unwrap();
         assert_eq!(consumed, data.len());
-        assert_eq!(out, vec![b"42"]);
+        assert_eq!(out.as_slice(), vec![b"42"]);
     }
 
     #[test]
     fn test_parse_resp_sync_resp3_set_type() {
         let data = b"~2\r\n$1\r\na\r\n$1\r\nb\r\n";
-        let mut out = Vec::new();
+        let mut out = ArgBuf::with_capacity(8);
         let consumed = parse_resp_sync(data, RespLimits::default(), &mut out)
             .unwrap()
             .unwrap();
         assert_eq!(consumed, data.len());
-        assert_eq!(out, vec![b"a", b"b"]);
+        assert_eq!(out.as_slice(), vec![b"a", b"b"]);
     }
 
     #[test]
     fn test_parse_resp_sync_resp3_map_type() {
         let data = b"%1\r\n$1\r\nk\r\n$1\r\nv\r\n";
-        let mut out = Vec::new();
+        let mut out = ArgBuf::with_capacity(8);
         let consumed = parse_resp_sync(data, RespLimits::default(), &mut out)
             .unwrap()
             .unwrap();
         assert_eq!(consumed, data.len());
-        assert_eq!(out, vec![b"k", b"v"]);
+        assert_eq!(out.as_slice(), vec![b"k", b"v"]);
     }
 
     #[test]
@@ -1277,7 +1392,7 @@ mod tests {
             max_array_len: 1,
             ..RespLimits::default()
         };
-        let mut out = Vec::new();
+        let mut out = ArgBuf::with_capacity(8);
         let err =
             parse_resp_sync(data, limits, &mut out).expect_err("should reject oversized array");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
@@ -1286,7 +1401,7 @@ mod tests {
     #[test]
     fn test_parse_resp_sync_null_array() {
         let data = b"*-1\r\n";
-        let mut out = Vec::new();
+        let mut out = ArgBuf::with_capacity(8);
         let consumed = parse_resp_sync(data, RespLimits::default(), &mut out)
             .unwrap()
             .unwrap();
@@ -1297,11 +1412,74 @@ mod tests {
     #[test]
     fn test_parse_resp_sync_empty_line() {
         let data = b"\r\n";
-        let mut out = Vec::new();
+        let mut out = ArgBuf::with_capacity(8);
         let consumed = parse_resp_sync(data, RespLimits::default(), &mut out)
             .unwrap()
             .unwrap();
         assert_eq!(consumed, data.len());
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn test_parse_resp_sync_rejects_oversized_line_without_newline() {
+        let limits = RespLimits {
+            max_inline_len: 4,
+            ..RespLimits::default()
+        };
+        let mut out = ArgBuf::with_capacity(8);
+        let err = parse_resp_sync(b"ABCDEF", limits, &mut out).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn test_parse_resp_sync_rejects_oversized_cmd_bytes() {
+        let data = b"*2\r\n$4\r\nAAAA\r\n$4\r\nBBBB\r\n";
+        let limits = RespLimits {
+            max_cmd_bytes: 6,
+            ..RespLimits::default()
+        };
+        let mut out = ArgBuf::with_capacity(8);
+        let err = parse_resp_sync(data, limits, &mut out).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn test_parse_resp_sync_rejects_invalid_bulk_crlf() {
+        let data = b"*1\r\n$4\r\nPINGXX";
+        let mut out = ArgBuf::with_capacity(8);
+        let err = parse_resp_sync(data, RespLimits::default(), &mut out).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn parse_resp_async_rejects_invalid_bulk_crlf() {
+        let data = b"*1\r\n$4\r\nPINGXX";
+        let mut r = BufReader::new(&data[..]);
+        let mut out = Vec::new();
+        let err = parse_resp_with_limits(&mut r, RespLimits::default(), &mut out)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn parse_resp_async_rejects_oversized_cmd_bytes() {
+        let data = b"*2\r\n$4\r\nAAAA\r\n$4\r\nBBBB\r\n";
+        let mut r = BufReader::new(&data[..]);
+        let limits = RespLimits {
+            max_cmd_bytes: 6,
+            ..RespLimits::default()
+        };
+        let mut out = Vec::new();
+        let err = parse_resp_with_limits(&mut r, limits, &mut out)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn resp_err_sanitizes_crlf_injection() {
+        let out = resp_err("foo\r\n+OK");
+        assert_eq!(&*out, b"-ERR foo  +OK\r\n");
     }
 }

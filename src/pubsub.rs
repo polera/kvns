@@ -3,22 +3,20 @@ use std::sync::Arc;
 
 use tokio::sync::{RwLock, mpsc};
 
-// ── Message types ─────────────────────────────────────────────────────────────
+pub(crate) const PUBSUB_CHANNEL_CAPACITY: usize = 1024;
 
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 pub(crate) enum PubSubMessage {
-    /// Regular channel message: ["message", channel, data]
-    Message { channel: String, data: Arc<[u8]> },
-    /// Pattern-matched message: ["pmessage", pattern, channel, data]
+    Message {
+        channel: String,
+        data: Arc<[u8]>,
+    },
     PMessage {
         pattern: String,
         channel: String,
         data: Arc<[u8]>,
     },
 }
-
-// ── Hub ───────────────────────────────────────────────────────────────────────
 
 pub(crate) type PubSubHub = Arc<RwLock<PubSubHubInner>>;
 
@@ -28,22 +26,17 @@ pub(crate) fn new_hub() -> PubSubHub {
 
 #[derive(Default)]
 pub(crate) struct PubSubHubInner {
-    /// channel → client_id → sender.  HashMap keyed by client_id gives O(1)
-    /// idempotency checks on subscribe and O(1) removal on unsubscribe/disconnect.
-    channels: HashMap<String, HashMap<u64, mpsc::UnboundedSender<PubSubMessage>>>,
-    /// pattern → client_id → sender. Same O(1) idempotency and removal as channels.
-    patterns: HashMap<String, HashMap<u64, mpsc::UnboundedSender<PubSubMessage>>>,
+    channels: HashMap<String, HashMap<u64, mpsc::Sender<PubSubMessage>>>,
+    patterns: HashMap<String, HashMap<u64, mpsc::Sender<PubSubMessage>>>,
 }
 
 impl PubSubHubInner {
-    /// Register `client_id` as a subscriber of `channel`.
     pub(crate) fn subscribe(
         &mut self,
         channel: &str,
         client_id: u64,
-        tx: mpsc::UnboundedSender<PubSubMessage>,
+        tx: mpsc::Sender<PubSubMessage>,
     ) {
-        // O(1) idempotency via HashMap key.
         self.channels
             .entry(channel.to_owned())
             .or_default()
@@ -51,7 +44,6 @@ impl PubSubHubInner {
             .or_insert(tx);
     }
 
-    /// Unregister `client_id` from `channel`.
     pub(crate) fn unsubscribe(&mut self, channel: &str, client_id: u64) {
         if let Some(subs) = self.channels.get_mut(channel) {
             subs.remove(&client_id);
@@ -61,7 +53,6 @@ impl PubSubHubInner {
         }
     }
 
-    /// Unregister `client_id` from a specific pattern subscription.
     pub(crate) fn punsubscribe(&mut self, pattern: &str, client_id: u64) {
         if let Some(subs) = self.patterns.get_mut(pattern) {
             subs.remove(&client_id);
@@ -71,12 +62,11 @@ impl PubSubHubInner {
         }
     }
 
-    /// Register `client_id` as a pattern subscriber.
     pub(crate) fn psubscribe(
         &mut self,
         pattern: &str,
         client_id: u64,
-        tx: mpsc::UnboundedSender<PubSubMessage>,
+        tx: mpsc::Sender<PubSubMessage>,
     ) {
         self.patterns
             .entry(pattern.to_owned())
@@ -85,7 +75,6 @@ impl PubSubHubInner {
             .or_insert(tx);
     }
 
-    /// Remove all subscriptions for `client_id` (called on disconnect).
     pub(crate) fn remove_client(&mut self, client_id: u64) {
         self.channels.retain(|_, subs| {
             subs.remove(&client_id);
@@ -97,23 +86,11 @@ impl PubSubHubInner {
         });
     }
 
-    /// Publish `data` to `channel`. Returns number of clients that received it.
-    ///
-    /// Takes `&self` so that concurrent publishes can hold simultaneous read
-    /// locks rather than serializing through a single write lock.  Dead senders
-    /// are not removed here; they are cleaned up lazily in `remove_client` and
-    /// `subscribe`/`unsubscribe`, which already hold write locks.
     pub(crate) fn publish(&self, channel: &str, data: &[u8]) -> usize {
         let mut count = 0usize;
-        // Allocate the shared payload and owned channel name lazily: a publish to
-        // a channel with no subscribers and no matching patterns (the common
-        // case) does no allocation at all. On the first recipient the payload is
-        // allocated once and every subscriber thereafter receives an Arc clone
-        // (ref-count bump only).
         let mut shared_data: Option<Arc<[u8]>> = None;
         let mut channel_owned: Option<String> = None;
 
-        // Exact channel matches.
         if let Some(subs) = self.channels.get(channel) {
             for tx in subs.values() {
                 let payload = Arc::clone(shared_data.get_or_insert_with(|| Arc::from(data)));
@@ -121,7 +98,7 @@ impl PubSubHubInner {
                     .get_or_insert_with(|| channel.to_owned())
                     .clone();
                 if tx
-                    .send(PubSubMessage::Message {
+                    .try_send(PubSubMessage::Message {
                         channel: chan,
                         data: payload,
                     })
@@ -132,7 +109,6 @@ impl PubSubHubInner {
             }
         }
 
-        // Pattern matches.
         let channel_bytes = channel.as_bytes();
         for (pattern, subs) in &self.patterns {
             if crate::commands::glob_match(pattern.as_bytes(), channel_bytes) {
@@ -142,7 +118,7 @@ impl PubSubHubInner {
                         .get_or_insert_with(|| channel.to_owned())
                         .clone();
                     if tx
-                        .send(PubSubMessage::PMessage {
+                        .try_send(PubSubMessage::PMessage {
                             pattern: pattern.clone(),
                             channel: chan,
                             data: payload,
@@ -181,7 +157,7 @@ mod tests {
     #[tokio::test]
     async fn subscribe_and_publish_delivers_message() {
         let mut h = hub();
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(PUBSUB_CHANNEL_CAPACITY);
 
         h.subscribe("news", 1, tx);
         let count = h.publish("news", b"hello");
@@ -200,7 +176,7 @@ mod tests {
     #[tokio::test]
     async fn subscribe_is_idempotent() {
         let mut h = hub();
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(PUBSUB_CHANNEL_CAPACITY);
 
         // Subscribe the same client twice.
         h.subscribe("ch", 1, tx.clone());
@@ -218,7 +194,7 @@ mod tests {
     #[tokio::test]
     async fn unsubscribe_removes_subscriber() {
         let mut h = hub();
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(PUBSUB_CHANNEL_CAPACITY);
 
         h.subscribe("ch", 1, tx);
         h.unsubscribe("ch", 1);
@@ -231,7 +207,7 @@ mod tests {
     #[test]
     fn unsubscribe_cleans_up_empty_channel_entry() {
         let mut h = hub();
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = mpsc::channel(PUBSUB_CHANNEL_CAPACITY);
 
         h.subscribe("ch", 1, tx);
         assert!(h.channels.contains_key("ch"));
@@ -246,7 +222,7 @@ mod tests {
     #[tokio::test]
     async fn psubscribe_and_publish_delivers_pmessage() {
         let mut h = hub();
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(PUBSUB_CHANNEL_CAPACITY);
 
         h.psubscribe("news.*", 1, tx);
         let count = h.publish("news.sports", b"goal!");
@@ -270,7 +246,7 @@ mod tests {
     #[tokio::test]
     async fn punsubscribe_removes_pattern_subscriber() {
         let mut h = hub();
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(PUBSUB_CHANNEL_CAPACITY);
 
         h.psubscribe("news.*", 1, tx);
         h.punsubscribe("news.*", 1);
@@ -286,15 +262,15 @@ mod tests {
     #[test]
     fn remove_client_removes_from_channels_and_patterns() {
         let mut h = hub();
-        let (tx1, _rx1) = mpsc::unbounded_channel();
-        let (tx2, _rx2) = mpsc::unbounded_channel();
+        let (tx1, _rx1) = mpsc::channel(PUBSUB_CHANNEL_CAPACITY);
+        let (tx2, _rx2) = mpsc::channel(PUBSUB_CHANNEL_CAPACITY);
 
         h.subscribe("ch1", 1, tx1.clone());
         h.subscribe("ch2", 1, tx1);
         h.psubscribe("pat*", 1, tx2);
 
         // Another client to keep entries alive.
-        let (tx3, _rx3) = mpsc::unbounded_channel();
+        let (tx3, _rx3) = mpsc::channel(PUBSUB_CHANNEL_CAPACITY);
         h.subscribe("ch1", 2, tx3);
 
         h.remove_client(1);
@@ -319,8 +295,8 @@ mod tests {
     #[tokio::test]
     async fn publish_counts_both_channel_and_pattern_matches() {
         let mut h = hub();
-        let (tx_chan, mut rx_chan) = mpsc::unbounded_channel();
-        let (tx_pat, mut rx_pat) = mpsc::unbounded_channel();
+        let (tx_chan, mut rx_chan) = mpsc::channel(PUBSUB_CHANNEL_CAPACITY);
+        let (tx_pat, mut rx_pat) = mpsc::channel(PUBSUB_CHANNEL_CAPACITY);
 
         h.subscribe("news.sports", 1, tx_chan);
         h.psubscribe("news.*", 2, tx_pat);
@@ -336,14 +312,25 @@ mod tests {
     #[test]
     fn dead_sender_not_counted_in_publish() {
         let mut h = hub();
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(PUBSUB_CHANNEL_CAPACITY);
 
         h.subscribe("ch", 1, tx);
 
-        // Drop the receiver so the sender is "dead".
         drop(rx);
 
         let count = h.publish("ch", b"dropped");
         assert_eq!(count, 0, "dead sender should not be counted");
+    }
+
+    #[test]
+    fn full_channel_drops_excess_messages_without_unbounded_growth() {
+        let mut h = hub();
+        let (tx, _rx) = mpsc::channel(2);
+
+        h.subscribe("ch", 1, tx);
+
+        assert_eq!(h.publish("ch", b"m1"), 1);
+        assert_eq!(h.publish("ch", b"m2"), 1);
+        assert_eq!(h.publish("ch", b"m3"), 0);
     }
 }
