@@ -138,48 +138,65 @@ run_suite() {
   trap - RETURN
 }
 
+read_metric_value() {
+  local file="$1"
+  local key="$2"
+  awk -F= -v k="$key" '$1 == k { print $2; exit }' "$file"
+}
+
 print_mode_summary() {
   local mode_name="$1"
   local metrics_file="$2"
 
-  source "$metrics_file"
+  local direct_set_ops direct_get_ops direct_set_lat direct_get_lat
+  local pipe_set_ops pipe_get_ops pipe_set_lat pipe_get_lat
+  direct_set_ops="$(read_metric_value "$metrics_file" DIRECT_SET_OPS)"
+  direct_get_ops="$(read_metric_value "$metrics_file" DIRECT_GET_OPS)"
+  direct_set_lat="$(read_metric_value "$metrics_file" DIRECT_SET_LAT)"
+  direct_get_lat="$(read_metric_value "$metrics_file" DIRECT_GET_LAT)"
+  pipe_set_ops="$(read_metric_value "$metrics_file" PIPE_SET_OPS)"
+  pipe_get_ops="$(read_metric_value "$metrics_file" PIPE_GET_OPS)"
+  pipe_set_lat="$(read_metric_value "$metrics_file" PIPE_SET_LAT)"
+  pipe_get_lat="$(read_metric_value "$metrics_file" PIPE_GET_LAT)"
 
   echo
   echo "${mode_name} summary"
   printf "%-26s %14s\n" "Metric" "kvns"
-  printf "%-26s %14s\n" "direct SET ops/sec" "$DIRECT_SET_OPS"
-  printf "%-26s %14s\n" "direct GET ops/sec" "$DIRECT_GET_OPS"
-  printf "%-26s %14s\n" "direct SET avg ms" "$DIRECT_SET_LAT"
-  printf "%-26s %14s\n" "direct GET avg ms" "$DIRECT_GET_LAT"
-  printf "%-26s %14s\n" "pipeline SET ops/sec" "$PIPE_SET_OPS"
-  printf "%-26s %14s\n" "pipeline GET ops/sec" "$PIPE_GET_OPS"
-  printf "%-26s %14s\n" "pipeline SET avg ms" "$PIPE_SET_LAT"
-  printf "%-26s %14s\n" "pipeline GET avg ms" "$PIPE_GET_LAT"
+  printf "%-26s %14s\n" "direct SET ops/sec" "$direct_set_ops"
+  printf "%-26s %14s\n" "direct GET ops/sec" "$direct_get_ops"
+  printf "%-26s %14s\n" "direct SET avg ms" "$direct_set_lat"
+  printf "%-26s %14s\n" "direct GET avg ms" "$direct_get_lat"
+  printf "%-26s %14s\n" "pipeline SET ops/sec" "$pipe_set_ops"
+  printf "%-26s %14s\n" "pipeline GET ops/sec" "$pipe_get_ops"
+  printf "%-26s %14s\n" "pipeline SET avg ms" "$pipe_set_lat"
+  printf "%-26s %14s\n" "pipeline GET avg ms" "$pipe_get_lat"
 }
 
 print_compare_summary() {
   local classic_metrics="$1"
   local sharded_metrics="$2"
 
-  source "$classic_metrics"
-  local c_direct_set_ops="$DIRECT_SET_OPS"
-  local c_direct_get_ops="$DIRECT_GET_OPS"
-  local c_pipe_set_ops="$PIPE_SET_OPS"
-  local c_pipe_get_ops="$PIPE_GET_OPS"
-  local c_direct_set_lat="$DIRECT_SET_LAT"
-  local c_direct_get_lat="$DIRECT_GET_LAT"
-  local c_pipe_set_lat="$PIPE_SET_LAT"
-  local c_pipe_get_lat="$PIPE_GET_LAT"
+  local c_direct_set_ops c_direct_get_ops c_pipe_set_ops c_pipe_get_ops
+  local c_direct_set_lat c_direct_get_lat c_pipe_set_lat c_pipe_get_lat
+  c_direct_set_ops="$(read_metric_value "$classic_metrics" DIRECT_SET_OPS)"
+  c_direct_get_ops="$(read_metric_value "$classic_metrics" DIRECT_GET_OPS)"
+  c_pipe_set_ops="$(read_metric_value "$classic_metrics" PIPE_SET_OPS)"
+  c_pipe_get_ops="$(read_metric_value "$classic_metrics" PIPE_GET_OPS)"
+  c_direct_set_lat="$(read_metric_value "$classic_metrics" DIRECT_SET_LAT)"
+  c_direct_get_lat="$(read_metric_value "$classic_metrics" DIRECT_GET_LAT)"
+  c_pipe_set_lat="$(read_metric_value "$classic_metrics" PIPE_SET_LAT)"
+  c_pipe_get_lat="$(read_metric_value "$classic_metrics" PIPE_GET_LAT)"
 
-  source "$sharded_metrics"
-  local s_direct_set_ops="$DIRECT_SET_OPS"
-  local s_direct_get_ops="$DIRECT_GET_OPS"
-  local s_pipe_set_ops="$PIPE_SET_OPS"
-  local s_pipe_get_ops="$PIPE_GET_OPS"
-  local s_direct_set_lat="$DIRECT_SET_LAT"
-  local s_direct_get_lat="$DIRECT_GET_LAT"
-  local s_pipe_set_lat="$PIPE_SET_LAT"
-  local s_pipe_get_lat="$PIPE_GET_LAT"
+  local s_direct_set_ops s_direct_get_ops s_pipe_set_ops s_pipe_get_ops
+  local s_direct_set_lat s_direct_get_lat s_pipe_set_lat s_pipe_get_lat
+  s_direct_set_ops="$(read_metric_value "$sharded_metrics" DIRECT_SET_OPS)"
+  s_direct_get_ops="$(read_metric_value "$sharded_metrics" DIRECT_GET_OPS)"
+  s_pipe_set_ops="$(read_metric_value "$sharded_metrics" PIPE_SET_OPS)"
+  s_pipe_get_ops="$(read_metric_value "$sharded_metrics" PIPE_GET_OPS)"
+  s_direct_set_lat="$(read_metric_value "$sharded_metrics" DIRECT_SET_LAT)"
+  s_direct_get_lat="$(read_metric_value "$sharded_metrics" DIRECT_GET_LAT)"
+  s_pipe_set_lat="$(read_metric_value "$sharded_metrics" PIPE_SET_LAT)"
+  s_pipe_get_lat="$(read_metric_value "$sharded_metrics" PIPE_GET_LAT)"
 
   echo
   echo "classic vs sharded"

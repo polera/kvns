@@ -168,6 +168,10 @@ All settings are read from environment variables at startup.
 | `KVNS_MAX_RESP_ARGS` | `1024` | Maximum number of arguments/elements accepted in one RESP command |
 | `KVNS_MAX_RESP_BULK_LEN` | `16777216` | Maximum bytes allowed for a single RESP bulk string |
 | `KVNS_MAX_RESP_INLINE_LEN` | `65536` | Maximum bytes allowed for a RESP inline/header line |
+| `KVNS_MAX_RESP_CMD_BYTES` | `33554432` | Maximum aggregate payload bytes accepted across all arguments of one RESP command |
+| `KVNS_IDLE_TIMEOUT` | `300` | Seconds before an idle non-subscriber connection is closed (`0` disables) |
+| `KVNS_WRITE_TIMEOUT` | `30` | Seconds before a stalled client write closes the connection (`0` disables) |
+| `KVNS_ENABLE_DEBUG` | `false` | Opt-in flag to enable the `DEBUG` command |
 
 Examples:
 

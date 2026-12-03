@@ -1,24 +1,15 @@
-//! io_uring connection handler — Linux only.
-//!
-//! Uses tokio-uring's completion-based I/O:
-//!   - `TcpStream::read(owned_buf)` / `write_all(owned_buf)` avoid epoll round-trips.
-//!   - A synchronous RESP parser works directly on buffered bytes (no async traits).
-//!   - All pipelined responses are coalesced into a single `write_all` syscall.
-//!
-//! The accept loop lives in `main.rs` (Linux path). Each worker thread runs its own
-//! `tokio_uring::start` with a dedicated io_uring ring. SO_REUSEPORT distributes
-//! incoming connections across rings at the kernel level.
-
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use tokio_uring::net::TcpStream;
 use tracing::debug;
 
-use crate::commands::{ConnState, dispatch as dispatch_classic};
-use crate::pubsub::{PubSubHub, PubSubMessage};
-use crate::resp::parse_resp_sync;
+use crate::commands::{ConnState, dispatch as dispatch_classic, encode_pubsub_message};
+use crate::pubsub::PubSubHub;
+use crate::resp::{ArgBuf, parse_resp_sync};
 use crate::server::{Backend, ServerLimits};
 use crate::sharded::dispatch as dispatch_sharded_sync;
 
@@ -26,9 +17,8 @@ static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 
 const READ_BUF_CAP: usize = 64 * 1024;
 const WRITE_BUF_CAP: usize = 64 * 1024;
+const REPLY_CHANNEL_CAP: usize = 64;
 
-/// Build a non-blocking TCP listener socket with SO_REUSEPORT so that multiple
-/// threads can each bind to the same address and the kernel load-balances accepts.
 pub(crate) fn make_listener(addr: &str) -> std::io::Result<tokio_uring::net::TcpListener> {
     let addr: std::net::SocketAddr = addr
         .parse()
@@ -48,14 +38,23 @@ pub(crate) fn make_listener(addr: &str) -> std::io::Result<tokio_uring::net::Tcp
     Ok(tokio_uring::net::TcpListener::from_std(std_listener))
 }
 
-/// Per-connection handler using io_uring owned-buffer I/O.
-///
-/// Lifecycle:
-///   1. Accumulate incoming bytes into `accum`.
-///   2. Synchronously parse all complete RESP commands from `accum`.
-///   3. Dispatch each command; collect responses into `write_buf`.
-///   4. Flush `write_buf` with a single `write_all` (one syscall for pipelined batches).
-///   5. Read more data; goto 2.
+async fn write_buf_with_timeout(
+    stream: &TcpStream,
+    buf: Vec<u8>,
+    timeout: Option<Duration>,
+) -> Option<Vec<u8>> {
+    match timeout {
+        Some(dur) => match tokio::time::timeout(dur, stream.write_all(buf)).await {
+            Ok((Ok(()), buf)) => Some(buf),
+            _ => None,
+        },
+        None => {
+            let (res, buf) = stream.write_all(buf).await;
+            res.ok().map(|()| buf)
+        }
+    }
+}
+
 pub(crate) async fn handle_connection(
     stream: TcpStream,
     backend: Backend,
@@ -64,21 +63,22 @@ pub(crate) async fn handle_connection(
     hub: PubSubHub,
 ) {
     let client_id = NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
-    let mut conn = ConnState::new(client_id);
-    let mut pubsub_rx: Option<mpsc::UnboundedReceiver<PubSubMessage>> = None;
+    let mut conn = ConnState::with_debug(client_id, limits.enable_debug);
+    let stream = Rc::new(stream);
+    let mut reply_tx: Option<mpsc::Sender<Vec<u8>>> = None;
 
-    // Accumulation buffer. `head` is the index of the first unprocessed byte.
-    // We compact (drain or clear) only when head crosses half the buffer length,
-    // amortising the O(N) shift to at most one per 2× consumed bytes.
+    let max_accum_bytes = limits
+        .resp
+        .max_cmd_bytes
+        .saturating_add(limits.resp.max_inline_len)
+        .saturating_add(READ_BUF_CAP);
+
     let mut accum: Vec<u8> = Vec::with_capacity(READ_BUF_CAP);
     let mut head = 0usize;
-    // Arg slots reused across commands (outer Vec capacity + inner Vec capacity both reused).
-    let mut args: Vec<Vec<u8>> = Vec::with_capacity(8);
-    // Response bytes batched before a single write_all.
+    let mut args = ArgBuf::with_capacity(8);
     let mut write_buf: Vec<u8> = Vec::with_capacity(WRITE_BUF_CAP);
 
     'conn: loop {
-        // ── Parse phase ──────────────────────────────────────────────────────
         write_buf.clear();
 
         loop {
@@ -88,52 +88,83 @@ pub(crate) async fn handle_connection(
                     if args.is_empty() {
                         continue;
                     }
-                    // Pubsub mode: flush each response immediately so the client
-                    // sees command confirmations without waiting for a batch flush.
-                    // This intentional per-command write_all is correct — do not
-                    // merge into the batched write_buf path.
-                    if conn.in_pubsub() {
+                    let (response, quit) = match &backend {
+                        Backend::Classic(store) => {
+                            dispatch_classic(args.as_slice(), store, &mut conn, &hub).await
+                        }
+                        Backend::Sharded(store) => {
+                            dispatch_sharded_sync(args.as_mut_slice(), store)
+                        }
+                    };
+
+                    if reply_tx.is_none()
+                        && let Some(mut rx) = conn.pubsub_rx_slot.take()
+                    {
                         if !write_buf.is_empty() {
                             let buf = std::mem::take(&mut write_buf);
-                            let (res, buf) = stream.write_all(buf).await;
-                            write_buf = buf;
-                            write_buf.clear();
-                            if res.is_err() {
-                                break 'conn;
+                            match write_buf_with_timeout(&stream, buf, limits.write_timeout).await {
+                                Some(buf) => {
+                                    write_buf = buf;
+                                    write_buf.clear();
+                                }
+                                None => break 'conn,
                             }
                         }
-                        let (response, quit) = match &backend {
-                            Backend::Classic(store) => {
-                                dispatch_classic(&args, store, &mut conn, &hub).await
+                        let (tx, mut reply_rx) = mpsc::channel::<Vec<u8>>(REPLY_CHANNEL_CAP);
+                        let writer_stream = Rc::clone(&stream);
+                        let write_timeout = limits.write_timeout;
+                        let resp_version = conn.resp_version;
+                        tokio_uring::spawn(async move {
+                            let mut reply_open = true;
+                            let mut pubsub_open = true;
+                            while reply_open || pubsub_open {
+                                tokio::select! {
+                                    reply = reply_rx.recv(), if reply_open => {
+                                        match reply {
+                                            Some(data) => {
+                                                if write_buf_with_timeout(&writer_stream, data, write_timeout).await.is_none() {
+                                                    break;
+                                                }
+                                            }
+                                            None => reply_open = false,
+                                        }
+                                    }
+                                    msg = rx.recv(), if pubsub_open => {
+                                        match msg {
+                                            Some(msg) => {
+                                                let encoded = encode_pubsub_message(&msg, resp_version);
+                                                if write_buf_with_timeout(&writer_stream, encoded, write_timeout).await.is_none() {
+                                                    break;
+                                                }
+                                            }
+                                            None => pubsub_open = false,
+                                        }
+                                    }
+                                }
                             }
-                            Backend::Sharded(store) => dispatch_sharded_sync(&mut args, store),
-                        };
-                        if pubsub_rx.is_none() {
-                            pubsub_rx = conn.pubsub_rx_slot.take();
-                        }
-                        let (res, _) = stream.write_all(response.into_owned()).await;
-                        if res.is_err() || quit {
+                        });
+                        reply_tx = Some(tx);
+                    }
+
+                    if let Some(tx) = &reply_tx {
+                        if tx.send(response.into_owned()).await.is_err() || quit {
                             break 'conn;
                         }
                         continue;
                     }
 
-                    let (response, quit) = match &backend {
-                        Backend::Classic(store) => {
-                            dispatch_classic(&args, store, &mut conn, &hub).await
-                        }
-                        Backend::Sharded(store) => dispatch_sharded_sync(&mut args, store),
-                    };
-                    if pubsub_rx.is_none() {
-                        pubsub_rx = conn.pubsub_rx_slot.take();
-                    }
                     write_buf.extend_from_slice(&response);
                     if quit {
-                        let (_, _) = stream.write_all(std::mem::take(&mut write_buf)).await;
+                        let _ = write_buf_with_timeout(
+                            &stream,
+                            std::mem::take(&mut write_buf),
+                            limits.write_timeout,
+                        )
+                        .await;
                         break 'conn;
                     }
                 }
-                Ok(None) => break, // incomplete frame — need more data
+                Ok(None) => break,
                 Err(e) => {
                     debug!(error = %e, "parse error, closing connection");
                     break 'conn;
@@ -141,8 +172,6 @@ pub(crate) async fn handle_connection(
             }
         }
 
-        // Compact the accumulator. When fully consumed, clear is O(1).
-        // Otherwise only shift when head has passed half the buffer to amortise cost.
         if head == accum.len() {
             accum.clear();
             head = 0;
@@ -151,34 +180,53 @@ pub(crate) async fn handle_connection(
             head = 0;
         }
 
-        // ── Write phase ──────────────────────────────────────────────────────
-        // One write_all covers all pipelined responses — one syscall per batch.
+        if accum.len().saturating_sub(head) > max_accum_bytes {
+            debug!("connection accumulation buffer limit exceeded, closing connection");
+            break;
+        }
+
         if !write_buf.is_empty() {
             let buf = std::mem::take(&mut write_buf);
-            let (res, buf) = stream.write_all(buf).await;
-            write_buf = buf;
-            write_buf.clear();
-            if res.is_err() {
-                break;
+            match write_buf_with_timeout(&stream, buf, limits.write_timeout).await {
+                Some(buf) => {
+                    write_buf = buf;
+                    write_buf.clear();
+                }
+                None => break,
             }
         }
 
-        // ── Read phase ───────────────────────────────────────────────────────
-        // Hand `accum`'s spare capacity directly to io_uring. The kernel DMA-fills
-        // the uninitialized region after `accum.len()` and tokio-uring calls
-        // `set_init(n)` to extend the length — zero intermediate copies.
         accum.reserve(READ_BUF_CAP);
-        let (res, buf) = stream.read(accum).await;
-        accum = buf;
-        match res {
-            Ok(0) => break, // EOF
-            Ok(_) => {}     // bytes appended directly into accum by io_uring
-            Err(e) => {
-                debug!(error = %e, "read error, closing connection");
-                break;
+        if !conn.in_pubsub()
+            && let Some(dur) = limits.idle_timeout
+        {
+            match tokio::time::timeout(dur, stream.read(accum)).await {
+                Ok((Ok(0), _)) => break,
+                Ok((Ok(_), buf)) => accum = buf,
+                Ok((Err(e), _)) => {
+                    debug!(error = %e, "read error, closing connection");
+                    break;
+                }
+                Err(_) => {
+                    debug!("connection idle timeout reached, closing connection");
+                    break;
+                }
+            }
+        } else {
+            let (res, buf) = stream.read(accum).await;
+            accum = buf;
+            match res {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) => {
+                    debug!(error = %e, "read error, closing connection");
+                    break;
+                }
             }
         }
     }
 
+    drop(reply_tx);
+    drop(conn);
     hub.write().await.remove_client(client_id);
 }

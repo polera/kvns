@@ -80,9 +80,9 @@ podman-compose-logs: ## Follow logs from podman compose
 	$(PODMAN) compose -f $(COMPOSE_FILE) logs -f
 
 podman-login-ghcr: ## Log in to GHCR
-	@test -n "$(GHCR_USER)" || (echo "GHCR_USER is required" && exit 1)
-	@test -n "$(GHCR_TOKEN)" || (echo "GHCR_TOKEN is required" && exit 1)
-	@printf '%s' "$(GHCR_TOKEN)" | $(PODMAN) login ghcr.io -u "$(GHCR_USER)" --password-stdin
+	@test -n "$$GHCR_USER" || (echo "GHCR_USER is required" && exit 1)
+	@test -n "$$GHCR_TOKEN" || (echo "GHCR_TOKEN is required" && exit 1)
+	@printf '%s' "$$GHCR_TOKEN" | $(PODMAN) login ghcr.io -u "$$GHCR_USER" --password-stdin
 
 podman-push-ghcr: ## Build and push multi-arch image to GHCR
 	@test -n "$(GHCR_IMAGE)" || (echo "GHCR_IMAGE is required" && exit 1)

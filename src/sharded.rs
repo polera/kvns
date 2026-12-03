@@ -16,6 +16,7 @@ use crate::resp::{
     resp_err_invalid_expire_time, resp_err_not_integer, resp_err_oom, resp_err_syntax, resp_int,
     resp_null, resp_ok, resp_pong, wrong_args,
 };
+use crate::store::checked_deadline_after;
 
 #[derive(Clone)]
 struct ShardedEntry {
@@ -190,15 +191,27 @@ impl ShardedDb {
         None
     }
 
-    fn put_value(&self, raw_key: &[u8], value: Vec<u8>, ttl: Option<Duration>) -> Result<(), ()> {
+    fn put_value(
+        &self,
+        raw_key: &[u8],
+        value: Vec<u8>,
+        ttl: Option<Duration>,
+    ) -> Result<(), Cow<'static, [u8]>> {
         let parsed = self.parse_key(raw_key);
         let key_len = parsed.key_len;
 
-        // Only pay the clock cost when TTL keys are actually in use.
         let now_opt = if ttl.is_some() {
             Some(Instant::now())
         } else {
             self.now_if_ttl()
+        };
+
+        let expiry = match ttl {
+            None => None,
+            Some(duration) => match checked_deadline_after(now_opt.unwrap(), duration) {
+                Some(deadline) => Some(deadline),
+                None => return Err(resp_err_invalid_expire_time()),
+            },
         };
 
         let mut shard = self.shards[parsed.shard_idx].write();
@@ -214,16 +227,15 @@ impl ShardedDb {
 
         if new_size > old_size {
             if !self.reserve_bytes(new_size - old_size) {
-                return Err(());
+                return Err(resp_err_oom());
             }
         } else {
             self.release_bytes(old_size - new_size);
         }
 
-        let expiry = ttl.map(|duration| {
+        if expiry.is_some() {
             self.has_ttl.store(true, Ordering::Relaxed);
-            now_opt.unwrap() + duration
-        });
+        }
         shard.insert(parsed.canonical, ShardedEntry { value, expiry });
         self.maybe_record_total_used();
         Ok(())
@@ -244,13 +256,13 @@ impl ShardedDb {
             self.purge_expired_locked(&mut shard, &parsed, now);
         }
 
-        let current = match shard.get(&parsed.canonical) {
-            None => 0,
+        let (current, existing_expiry) = match shard.get(&parsed.canonical) {
+            None => (0, None),
             Some(entry) => match std::str::from_utf8(&entry.value)
                 .ok()
                 .and_then(|s| s.parse::<i64>().ok())
             {
-                Some(n) => n,
+                Some(n) => (n, entry.expiry),
                 None => return Err(resp_err_not_integer()),
             },
         };
@@ -269,9 +281,7 @@ impl ShardedDb {
 
         if new_size > old_size {
             if !self.reserve_bytes(new_size - old_size) {
-                return Err(resp_err(
-                    "OOM command not allowed when used memory > 'maxmemory'",
-                ));
+                return Err(resp_err_oom());
             }
         } else {
             self.release_bytes(old_size - new_size);
@@ -281,7 +291,7 @@ impl ShardedDb {
             parsed.canonical,
             ShardedEntry {
                 value: new_value,
-                expiry: None,
+                expiry: existing_expiry,
             },
         );
         self.maybe_record_total_used();
@@ -334,7 +344,6 @@ impl ShardedDb {
                 }
                 let entry = occupied.get_mut();
                 entry.value.extend_from_slice(suffix);
-                entry.expiry = None;
                 let len = entry.value.len() as i64;
                 self.maybe_record_total_used();
                 Ok(len)
@@ -399,26 +408,33 @@ impl ShardedDb {
         }
     }
 
-    /// Set all key-value pairs only if none of the keys already exist. Acquires
-    /// shard write locks in index order to avoid deadlock. Returns `Ok(true)` on
-    /// success, `Ok(false)` if any key exists, `Err(())` on OOM.
     fn msetnx_atomic(&self, pairs: Vec<(ParsedKey, Vec<u8>)>) -> Result<bool, ()> {
         let now_opt = self.now_if_ttl();
-        // Group pairs by shard index (BTreeMap → sorted order prevents deadlock).
-        let mut by_shard: BTreeMap<usize, Vec<(ParsedKey, Vec<u8>)>> = BTreeMap::new();
+        let mut deduped: Vec<(ParsedKey, Vec<u8>)> = Vec::with_capacity(pairs.len());
+        let mut positions: AHashMap<CanonicalKey, usize> = AHashMap::with_capacity(pairs.len());
         for (parsed, value) in pairs {
+            if let Some(&idx) = positions.get(&parsed.canonical) {
+                deduped[idx].1 = value;
+            } else {
+                let idx = deduped.len();
+                positions.insert(parsed.canonical.clone(), idx);
+                deduped.push((parsed, value));
+            }
+        }
+        let mut by_shard: BTreeMap<usize, Vec<(ParsedKey, Vec<u8>)>> = BTreeMap::new();
+        let mut total_bytes = 0usize;
+        for (parsed, value) in deduped {
+            total_bytes = total_bytes.saturating_add(Self::entry_size(parsed.key_len, value.len()));
             by_shard
                 .entry(parsed.shard_idx)
                 .or_default()
                 .push((parsed, value));
         }
-        // Acquire all write locks in shard-index order.
         let mut guards: Vec<ShardWriteGuard<'_>> = Vec::with_capacity(by_shard.len());
         for &shard_idx in by_shard.keys() {
             let guard = self.shards[shard_idx].write();
             guards.push((shard_idx, guard));
         }
-        // First pass: purge expired + check existence.
         for (shard_idx, guard) in &mut guards {
             if let Some(shard_pairs) = by_shard.get(&*shard_idx) {
                 let shard: &mut AHashMap<CanonicalKey, ShardedEntry> = guard;
@@ -432,15 +448,13 @@ impl ShardedDb {
                 }
             }
         }
-        // Second pass: reserve bytes + insert.
+        if !self.reserve_bytes(total_bytes) {
+            return Err(());
+        }
         for (shard_idx, guard) in &mut guards {
             if let Some(shard_pairs) = by_shard.get_mut(&*shard_idx) {
                 let shard: &mut AHashMap<CanonicalKey, ShardedEntry> = guard;
                 for (parsed, value) in shard_pairs.drain(..) {
-                    let size = Self::entry_size(parsed.key_len, value.len());
-                    if !self.reserve_bytes(size) {
-                        return Err(());
-                    }
                     shard.insert(
                         parsed.canonical,
                         ShardedEntry {
@@ -467,8 +481,8 @@ fn set_ttl_from_args(args: &[Vec<u8>]) -> Result<Option<Duration>, Cow<'static, 
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
     {
-        Some(v) => v,
-        None => return Err(resp_err_invalid_expire_time()),
+        Some(v) if v > 0 => v,
+        _ => return Err(resp_err_invalid_expire_time()),
     };
     if args[3].eq_ignore_ascii_case(b"PX") {
         Ok(Some(Duration::from_millis(amount)))
@@ -513,10 +527,9 @@ pub(crate) fn dispatch(args: &mut [Vec<u8>], store: &ShardedStore) -> (Cow<'stat
                 Err(err) => return (err, false),
             };
             let value = std::mem::take(&mut args[2]);
-            if store.put_value(&args[1], value, ttl).is_ok() {
-                resp_ok()
-            } else {
-                resp_err_oom()
+            match store.put_value(&args[1], value, ttl) {
+                Ok(()) => resp_ok(),
+                Err(err) => err,
             }
         }
         b"GET" => {
@@ -550,8 +563,8 @@ pub(crate) fn dispatch(args: &mut [Vec<u8>], store: &ShardedStore) -> (Cow<'stat
             let mut i = 1usize;
             while i + 1 < args.len() {
                 let value = std::mem::take(&mut args[i + 1]);
-                if store.put_value(&args[i], value, None).is_err() {
-                    return (resp_err_oom(), false);
+                if let Err(err) = store.put_value(&args[i], value, None) {
+                    return (err, false);
                 }
                 i += 2;
             }
@@ -735,7 +748,7 @@ pub(crate) fn dispatch(args: &mut [Vec<u8>], store: &ShardedStore) -> (Cow<'stat
             if idx == 0 {
                 resp_ok()
             } else {
-                resp_err("ERR DB index is out of range")
+                resp_err("DB index is out of range")
             }
         }
         b"HELLO" | b"DEL" => resp_err("command not supported in sharded mode"),
@@ -1150,7 +1163,35 @@ mod tests {
             &*(dispatch(&mut args(&["GET", "ns/k"]), &store).0),
             b"$10\r\nnamespaced\r\n"
         );
-        // DBSIZE should show 2 keys
         assert_eq!(&*(dispatch(&mut args(&["DBSIZE"]), &store).0), b":2\r\n");
+    }
+
+    #[tokio::test]
+    async fn set_overflowing_ex_returns_error_without_panic() {
+        let store = ShardedDb::new(1024 * 1024, 4);
+        let max_u64 = u64::MAX.to_string();
+        let resp = dispatch(&mut args(&["SET", "k", "v", "EX", &max_u64]), &store).0;
+        assert_eq!(&*resp, b"-ERR invalid expire time\r\n");
+    }
+
+    #[tokio::test]
+    async fn incr_and_append_preserve_ttl_and_msetnx_dedupes_keys() {
+        let store = ShardedDb::new(1024 * 1024, 4);
+        dispatch(&mut args(&["SET", "c", "1", "PX", "40"]), &store);
+        assert_eq!(&*dispatch(&mut args(&["INCR", "c"]), &store).0, b":2\r\n");
+        assert_eq!(
+            &*dispatch(&mut args(&["APPEND", "c", "0"]), &store).0,
+            b":2\r\n"
+        );
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(&*dispatch(&mut args(&["GET", "c"]), &store).0, b"$-1\r\n");
+
+        let small = ShardedDb::new(16, 4);
+        let r = dispatch(&mut args(&["MSETNX", "k", "123", "k", "456"]), &small).0;
+        assert_eq!(&*r, b":1\r\n");
+        assert_eq!(
+            &*dispatch(&mut args(&["GET", "k"]), &small).0,
+            b"$3\r\n456\r\n"
+        );
     }
 }

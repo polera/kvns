@@ -2,8 +2,36 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Deref;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant, SystemTime};
+
+const MAX_EXPIRY_UNIX_MS: u128 = i64::MAX as u128;
+
+pub(crate) fn checked_deadline_after(now: Instant, ttl: Duration) -> Option<Instant> {
+    if ttl.as_millis() > MAX_EXPIRY_UNIX_MS {
+        return None;
+    }
+    let target_sys = SystemTime::now().checked_add(ttl)?;
+    let target_unix_ms = target_sys
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .ok()?
+        .as_millis();
+    if target_unix_ms > MAX_EXPIRY_UNIX_MS {
+        return None;
+    }
+    now.checked_add(ttl)
+}
+
+pub(crate) fn checked_deadline_from_unix(duration_since_epoch: Duration) -> Option<Instant> {
+    if duration_since_epoch.as_millis() > MAX_EXPIRY_UNIX_MS {
+        return None;
+    }
+    let target = SystemTime::UNIX_EPOCH.checked_add(duration_since_epoch)?;
+    match target.duration_since(SystemTime::now()) {
+        Ok(remaining) => Instant::now().checked_add(remaining),
+        Err(_) => Some(Instant::now()),
+    }
+}
 
 /// A sorted set with O(1) member lookup and O(log n) rank queries.
 #[derive(Clone, Default)]
@@ -228,10 +256,14 @@ impl Clone for Entry {
 
 impl Entry {
     pub(crate) fn new(value: Vec<u8>, ttl: Option<Duration>) -> Self {
+        Self::with_expiry(value, ttl.and_then(|d| Instant::now().checked_add(d)))
+    }
+
+    pub(crate) fn with_expiry(value: Vec<u8>, expiry: Option<Instant>) -> Self {
         Self {
             value: ValueCell::new(Value::String(value)),
             hits: AtomicU64::new(0),
-            expiry: ttl.map(|d| Instant::now() + d),
+            expiry,
         }
     }
 
@@ -279,8 +311,185 @@ impl Entry {
     }
 }
 
-/// Gauge values captured by `put_deferred`; emit them after releasing the store lock
-/// to avoid holding the write lock while Prometheus's internal DashMap is updated.
+const MAX_METRIC_NAMESPACES: usize = 1024;
+const OVERFLOW_METRIC_NAMESPACE: &str = "_other";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WatchStamp {
+    pub(crate) flush_version: u64,
+    pub(crate) key_version: u64,
+    pub(crate) absent_delete_version: u64,
+}
+
+struct NsCounters {
+    keys: AtomicUsize,
+    bytes: AtomicUsize,
+}
+
+impl NsCounters {
+    fn new() -> Self {
+        Self {
+            keys: AtomicUsize::new(0),
+            bytes: AtomicUsize::new(0),
+        }
+    }
+}
+
+fn atomic_saturating_sub(counter: &AtomicUsize, diff: usize) -> usize {
+    let mut cur = counter.load(Ordering::Relaxed);
+    loop {
+        let next = cur.saturating_sub(diff);
+        match counter.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+fn atomic_adjust(counter: &AtomicUsize, old_val: usize, new_val: usize) -> usize {
+    if new_val >= old_val {
+        let diff = new_val - old_val;
+        counter
+            .fetch_add(diff, Ordering::Relaxed)
+            .saturating_add(diff)
+    } else {
+        atomic_saturating_sub(counter, old_val - new_val)
+    }
+}
+
+fn atomic_adjust_signed(counter: &AtomicUsize, delta: isize) -> usize {
+    if delta > 0 {
+        let d = delta as usize;
+        counter.fetch_add(d, Ordering::Relaxed).saturating_add(d)
+    } else if delta < 0 {
+        atomic_saturating_sub(counter, delta.unsigned_abs())
+    } else {
+        counter.load(Ordering::Relaxed)
+    }
+}
+
+pub(crate) struct GlobalAccounting {
+    pub(crate) memory_limit: usize,
+    used_bytes: AtomicUsize,
+    namespaces: RwLock<HashMap<String, NsCounters>>,
+}
+
+impl GlobalAccounting {
+    pub(crate) fn new(memory_limit: usize) -> Self {
+        metrics::gauge!("kvns_memory_limit_bytes").set(memory_limit as f64);
+        metrics::gauge!("kvns_memory_used_bytes_total").set(0.0);
+        Self {
+            memory_limit,
+            used_bytes: AtomicUsize::new(0),
+            namespaces: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn used_bytes(&self) -> usize {
+        self.used_bytes.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn metric_namespace(&self, namespace: &str) -> String {
+        let map = self.namespaces.read();
+        if map.contains_key(namespace) || map.len() < MAX_METRIC_NAMESPACES {
+            namespace.to_owned()
+        } else {
+            OVERFLOW_METRIC_NAMESPACE.to_owned()
+        }
+    }
+
+    pub(crate) fn adjust(
+        &self,
+        namespace: &str,
+        old_size: usize,
+        new_size: usize,
+        key_delta: isize,
+    ) -> StoreMetrics {
+        let total_bytes = atomic_adjust(&self.used_bytes, old_size, new_size);
+        let (metric_ns, ns_keys, ns_bytes) = {
+            let map = self.namespaces.read();
+            if let Some(counters) = map.get(namespace) {
+                (
+                    namespace.to_owned(),
+                    atomic_adjust_signed(&counters.keys, key_delta),
+                    atomic_adjust(&counters.bytes, old_size, new_size),
+                )
+            } else {
+                drop(map);
+                let mut map = self.namespaces.write();
+                let target_ns = if map.contains_key(namespace) || map.len() < MAX_METRIC_NAMESPACES
+                {
+                    namespace.to_owned()
+                } else {
+                    OVERFLOW_METRIC_NAMESPACE.to_owned()
+                };
+                let counters = map.entry(target_ns.clone()).or_insert_with(NsCounters::new);
+                (
+                    target_ns,
+                    atomic_adjust_signed(&counters.keys, key_delta),
+                    atomic_adjust(&counters.bytes, old_size, new_size),
+                )
+            }
+        };
+        StoreMetrics {
+            namespace: metric_ns,
+            ns_keys,
+            ns_bytes,
+            total_bytes,
+        }
+    }
+
+    pub(crate) fn snapshot_ns(&self, namespace: &str) -> StoreMetrics {
+        let total_bytes = self.used_bytes();
+        let (metric_ns, ns_keys, ns_bytes) = {
+            let map = self.namespaces.read();
+            if let Some(c) = map.get(namespace) {
+                (
+                    namespace.to_owned(),
+                    c.keys.load(Ordering::Relaxed),
+                    c.bytes.load(Ordering::Relaxed),
+                )
+            } else if map.len() >= MAX_METRIC_NAMESPACES {
+                let (k, b) = map
+                    .get(OVERFLOW_METRIC_NAMESPACE)
+                    .map(|c| {
+                        (
+                            c.keys.load(Ordering::Relaxed),
+                            c.bytes.load(Ordering::Relaxed),
+                        )
+                    })
+                    .unwrap_or((0, 0));
+                (OVERFLOW_METRIC_NAMESPACE.to_owned(), k, b)
+            } else {
+                (namespace.to_owned(), 0, 0)
+            }
+        };
+        StoreMetrics {
+            namespace: metric_ns,
+            ns_keys,
+            ns_bytes,
+            total_bytes,
+        }
+    }
+
+    pub(crate) fn reset_all(&self) {
+        self.used_bytes.store(0, Ordering::Relaxed);
+        let ns_names: Vec<String> = {
+            let map = self.namespaces.read();
+            for counters in map.values() {
+                counters.keys.store(0, Ordering::Relaxed);
+                counters.bytes.store(0, Ordering::Relaxed);
+            }
+            map.keys().cloned().collect()
+        };
+        for ns in ns_names {
+            metrics::gauge!("kvns_keys_total", "namespace" => ns.clone()).set(0.0);
+            metrics::gauge!("kvns_memory_used_bytes", "namespace" => ns).set(0.0);
+        }
+        metrics::gauge!("kvns_memory_used_bytes_total").set(0.0);
+    }
+}
+
 pub(crate) struct StoreMetrics {
     namespace: String,
     ns_keys: usize,
@@ -299,30 +508,28 @@ impl StoreMetrics {
 }
 
 pub(crate) struct Db {
-    /// Outer key: namespace ("default" = unqualified keys).
-    /// Inner key: the local key within that namespace.
     pub(crate) entries: HashMap<String, HashMap<String, Entry>>,
     pub(crate) used_bytes: usize,
     pub(crate) memory_limit: usize,
-    /// Per-namespace byte totals used to drive per-namespace gauge labels.
     pub(crate) namespace_bytes: HashMap<String, usize>,
     pub(crate) eviction_threshold: f64,
     pub(crate) eviction_policy: EvictionPolicy,
     pub(crate) namespace_eviction_policies: HashMap<String, EvictionPolicy>,
-    /// Keys pending deletion at the next EAR sweep.
     pub(crate) ear_pending: HashSet<(String, String)>,
-    /// Monotonically increasing write counter; bumped on every put/delete.
     pub(crate) write_version: u64,
-    /// Last write version for each (namespace, key).  Used by WATCH to detect
-    /// concurrent modifications between WATCH and EXEC.
-    /// Nested to allow zero-allocation lookups via &str keys.
+    pub(crate) delete_version: u64,
+    pub(crate) flush_version: u64,
     pub(crate) key_versions: HashMap<String, HashMap<String, u64>>,
+    global: Arc<GlobalAccounting>,
 }
 
 impl Db {
     pub(crate) fn new(memory_limit: usize) -> Self {
-        metrics::gauge!("kvns_memory_limit_bytes").set(memory_limit as f64);
-        metrics::gauge!("kvns_memory_used_bytes_total").set(0.0);
+        Self::with_global(Arc::new(GlobalAccounting::new(memory_limit)))
+    }
+
+    pub(crate) fn with_global(global: Arc<GlobalAccounting>) -> Self {
+        let memory_limit = global.memory_limit;
         Self {
             entries: HashMap::new(),
             used_bytes: 0,
@@ -333,8 +540,15 @@ impl Db {
             namespace_eviction_policies: HashMap::new(),
             ear_pending: HashSet::new(),
             write_version: 0,
+            delete_version: 0,
+            flush_version: 0,
             key_versions: HashMap::new(),
+            global,
         }
+    }
+
+    pub(crate) fn global_used_bytes(&self) -> usize {
+        self.global.used_bytes()
     }
 
     /// Remove the entry if it exists and is expired. No-op otherwise.
@@ -403,17 +617,10 @@ impl Db {
         }
     }
 
-    /// Attempt to free enough memory in `namespace` so that a write of
-    /// `net_delta` additional bytes can succeed.
-    ///
-    /// Returns `true` if there is now enough room for the write; `false` if
-    /// eviction is not configured or could not free enough space.
     pub(crate) fn evict_for_write(&mut self, namespace: &str, net_delta: usize) -> bool {
-        // 1. Zero-delta writes always fit.
         if net_delta == 0 {
             return true;
         }
-        // 2. No eviction policy or EAR → cannot help.
         let policy = self.policy_for_namespace(namespace);
         if matches!(
             policy,
@@ -421,33 +628,47 @@ impl Db {
         ) {
             return false;
         }
-        // 3. Only evict when we are at or above the threshold fraction.
         let threshold_bytes = (self.memory_limit as f64 * self.eviction_threshold) as usize;
-        if self.used_bytes < threshold_bytes {
-            return false;
+        let would_use = self.global_used_bytes().saturating_add(net_delta);
+        if would_use <= self.memory_limit
+            && (self.eviction_threshold <= 0.0 || would_use <= threshold_bytes)
+        {
+            return true;
         }
-        // 4. Evict in rounds.  Candidate buffer lives across rounds to amortise
-        //    allocation; keys are still owned because we need `&mut self` to
-        //    call `delete_deferred` after borrowing from `self.entries`.
+        let target_limit = if would_use > self.memory_limit {
+            self.memory_limit
+        } else {
+            threshold_bytes
+        };
+
         const EVICTION_SAMPLE_SIZE: usize = 32;
         const MAX_ROUNDS: usize = 20;
         let mut total_count = 0u64;
         let mut rounds = 0;
         let mut candidates: Vec<(String, u64, usize)> = Vec::with_capacity(EVICTION_SAMPLE_SIZE);
-        while self.used_bytes.saturating_add(net_delta) > self.memory_limit && rounds < MAX_ROUNDS {
-            let would_use = self.used_bytes.saturating_add(net_delta);
-            if would_use <= self.memory_limit {
+        while self.global_used_bytes().saturating_add(net_delta) > target_limit
+            && rounds < MAX_ROUNDS
+        {
+            let cur_would_use = self.global_used_bytes().saturating_add(net_delta);
+            if cur_would_use <= target_limit {
                 break;
             }
-            let overflow = would_use - self.memory_limit;
+            let overflow = cur_would_use - target_limit;
 
-            // 5. Sample up to EVICTION_SAMPLE_SIZE keys from the namespace.
-            let ns_map = match self.entries.get(namespace) {
-                None => return false,
-                Some(m) => m,
+            let Some(ns_map) = self.entries.get(namespace) else {
+                break;
             };
+            if ns_map.is_empty() {
+                break;
+            }
             candidates.clear();
-            for (k, e) in ns_map.iter().take(EVICTION_SAMPLE_SIZE) {
+            let offset = (self.write_version as usize).wrapping_add(rounds) % ns_map.len();
+            for (k, e) in ns_map
+                .iter()
+                .cycle()
+                .skip(offset)
+                .take(EVICTION_SAMPLE_SIZE.min(ns_map.len()))
+            {
                 candidates.push((
                     k.clone(),
                     e.hits.load(Ordering::Relaxed),
@@ -458,8 +679,6 @@ impl Db {
                 break;
             }
 
-            // 6. Sort sample by eviction order (sample is ≤ 32 items; plain sort
-            //    is fine).
             match policy {
                 EvictionPolicy::Lfu => candidates.sort_unstable_by_key(|(_, hits, _)| *hits),
                 EvictionPolicy::Mfu => {
@@ -468,39 +687,48 @@ impl Db {
                 EvictionPolicy::None | EvictionPolicy::ExpireAfterRead => unreachable!(),
             }
 
-            // 7. Evict from sample until round's overflow is covered.
-            // Use delete_deferred to avoid emitting Prometheus gauge updates on
-            // every evicted key while the write lock is held; we emit once below.
             let mut freed = 0usize;
             for (key, _, size) in candidates.drain(..) {
                 if freed >= overflow {
                     break;
                 }
                 self.delete_deferred(namespace, &key);
-                freed += size;
+                freed = freed.saturating_add(size);
                 total_count += 1;
             }
             rounds += 1;
         }
 
-        // 8. Trace log.
-        tracing::debug!(namespace, rounds, "evicted keys");
-        // 9. Emit one consolidated gauge snapshot after all evictions complete
-        //    rather than one per deleted key.
-        let ns_keys = self.entries.get(namespace).map(|ns| ns.len()).unwrap_or(0);
-        let ns_bytes = self.namespace_bytes.get(namespace).copied().unwrap_or(0);
-        StoreMetrics {
-            namespace: namespace.to_owned(),
-            ns_keys,
-            ns_bytes,
-            total_bytes: self.used_bytes,
+        if total_count > 0 {
+            tracing::debug!(namespace, rounds, total_count, "evicted keys");
+            let m = self.global.snapshot_ns(namespace);
+            let metric_ns = m.namespace.clone();
+            m.emit();
+            metrics::counter!("kvns_evictions_total", "namespace" => metric_ns)
+                .increment(total_count);
         }
-        .emit();
-        metrics::counter!("kvns_evictions_total", "namespace" => namespace.to_owned())
-            .increment(total_count);
 
-        // 10. Did we free enough?
-        self.used_bytes.saturating_add(net_delta) <= self.memory_limit
+        self.global_used_bytes().saturating_add(net_delta) <= self.memory_limit
+    }
+
+    pub(crate) fn should_trigger_eviction(&self, namespace: &str, net_delta: usize) -> bool {
+        if net_delta == 0 {
+            return false;
+        }
+        let would_use = self.global_used_bytes().saturating_add(net_delta);
+        if would_use > self.memory_limit {
+            return true;
+        }
+        if matches!(
+            self.policy_for_namespace(namespace),
+            EvictionPolicy::Lfu | EvictionPolicy::Mfu
+        ) && self.eviction_threshold > 0.0
+            && self.eviction_threshold < 1.0
+        {
+            let threshold_bytes = (self.memory_limit as f64 * self.eviction_threshold) as usize;
+            return would_use > threshold_bytes;
+        }
+        false
     }
 
     /// Net additional bytes required to store `new_value_byte_len` bytes under
@@ -522,18 +750,12 @@ impl Db {
         namespace.len() + key.len() + value_byte_len
     }
 
-    /// Insert an entry and return the metric snapshot; caller is responsible for
-    /// calling `.emit()` at an appropriate point (ideally after releasing the lock).
     pub(crate) fn put_deferred(
         &mut self,
         namespace: &str,
         key: &str,
         entry: Entry,
     ) -> StoreMetrics {
-        // A fresh write cancels any pending EAR eviction for this key.
-        // `ear_pending` is empty unless an EAR namespace is configured, so skip
-        // the two String allocations the tuple lookup would otherwise cost on
-        // every write.
         if !self.ear_pending.is_empty() {
             self.ear_pending
                 .remove(&(namespace.to_owned(), key.to_owned()));
@@ -541,26 +763,21 @@ impl Db {
 
         let new_size = Self::entry_size(namespace, key, entry.value.byte_len());
 
-        // Look the namespace's entry map up once (only allocating the namespace
-        // String on first use), then reuse it for the old-size delta, the
-        // insert, and the key count.
         let ns_map = match self.entries.get_mut(namespace) {
             Some(m) => m,
             None => self.entries.entry(namespace.to_owned()).or_default(),
         };
+        let existed = ns_map.contains_key(key);
         let old_size = ns_map
             .get(key)
             .map(|e| Self::entry_size(namespace, key, e.value.byte_len()))
             .unwrap_or(0);
-        // Overwrite in place when the key exists (no key allocation); only
-        // allocate the key String when inserting a new one.
         match ns_map.get_mut(key) {
             Some(slot) => *slot = entry,
             None => {
                 ns_map.insert(key.to_owned(), entry);
             }
         }
-        let ns_keys = ns_map.len();
 
         self.used_bytes = self
             .used_bytes
@@ -575,7 +792,6 @@ impl Db {
                 .or_insert(0),
         };
         *nb = nb.saturating_sub(old_size).saturating_add(new_size);
-        let ns_bytes = *nb;
 
         self.write_version += 1;
         let key_versions = match self.key_versions.get_mut(namespace) {
@@ -589,12 +805,58 @@ impl Db {
             }
         }
 
-        StoreMetrics {
-            namespace: namespace.to_owned(),
-            ns_keys,
-            ns_bytes,
-            total_bytes: self.used_bytes,
+        let key_delta = if existed { 0 } else { 1 };
+        self.global.adjust(namespace, old_size, new_size, key_delta)
+    }
+
+    pub(crate) fn record_entry_mutation(
+        &mut self,
+        namespace: &str,
+        key: &str,
+        old_value_len: Option<usize>,
+        new_value_len: Option<usize>,
+    ) -> StoreMetrics {
+        if !self.ear_pending.is_empty() {
+            self.ear_pending
+                .remove(&(namespace.to_owned(), key.to_owned()));
         }
+        let old_size = old_value_len
+            .map(|v| Self::entry_size(namespace, key, v))
+            .unwrap_or(0);
+        let new_size = new_value_len
+            .map(|v| Self::entry_size(namespace, key, v))
+            .unwrap_or(0);
+        let key_delta = match (old_value_len, new_value_len) {
+            (None, Some(_)) => 1,
+            (Some(_), None) => -1,
+            _ => 0,
+        };
+        self.used_bytes = self
+            .used_bytes
+            .saturating_sub(old_size)
+            .saturating_add(new_size);
+        if let Some(nb) = self.namespace_bytes.get_mut(namespace) {
+            *nb = nb.saturating_sub(old_size).saturating_add(new_size);
+        } else if new_size > 0 {
+            self.namespace_bytes.insert(namespace.to_owned(), new_size);
+        }
+        if new_value_len.is_none() {
+            if let Some(ns_map) = self.entries.get_mut(namespace) {
+                ns_map.remove(key);
+                if ns_map.is_empty() {
+                    self.entries.remove(namespace);
+                    self.namespace_bytes.remove(namespace);
+                }
+            }
+            self.write_version += 1;
+            self.delete_version += 1;
+            if let Some(m) = self.key_versions.get_mut(namespace) {
+                m.remove(key);
+            }
+        } else {
+            self.touch_key_version(namespace, key);
+        }
+        self.global.adjust(namespace, old_size, new_size, key_delta)
     }
 
     /// Insert an entry and immediately emit Prometheus gauge updates.
@@ -616,61 +878,56 @@ impl Db {
             .insert(key.to_owned(), self.write_version);
     }
 
-    /// Returns the write version recorded the last time `(namespace, key)` was
-    /// written.  Returns `0` if the key has never been written.
-    pub(crate) fn key_version(&self, namespace: &str, key: &str) -> u64 {
-        self.key_versions
+    pub(crate) fn watch_stamp(&self, namespace: &str, key: &str) -> WatchStamp {
+        let key_version = self
+            .key_versions
             .get(namespace)
             .and_then(|m| m.get(key))
             .copied()
-            .unwrap_or(0)
+            .unwrap_or(0);
+        let absent_delete_version = if key_version == 0 {
+            self.delete_version
+        } else {
+            0
+        };
+        WatchStamp {
+            flush_version: self.flush_version,
+            key_version,
+            absent_delete_version,
+        }
     }
 
-    /// Remove a key and return the removed entry along with a metrics snapshot.
-    /// The caller is responsible for calling `.emit()` on the snapshot —
-    /// ideally after the write lock has been released to avoid emitting
-    /// Prometheus gauge updates while writers are blocked.
-    ///
-    /// Use `delete` when immediate emission is acceptable; use this variant
-    /// inside hot loops (e.g. eviction) where deferring is critical.
     pub(crate) fn delete_deferred(
         &mut self,
         namespace: &str,
         key: &str,
     ) -> (Option<Entry>, StoreMetrics) {
-        // `ear_pending` is empty unless an EAR namespace is configured; skip the
-        // tuple allocation on every delete in the common case.
         if !self.ear_pending.is_empty() {
             self.ear_pending
                 .remove(&(namespace.to_owned(), key.to_owned()));
-        }
-        self.write_version += 1;
-        if let Some(m) = self.key_versions.get_mut(namespace) {
-            m.remove(key);
         }
         let removed = self
             .entries
             .get_mut(namespace)
             .and_then(|ns| ns.remove(key));
-        if let Some(ref e) = removed {
+        let m = if let Some(ref e) = removed {
+            self.write_version += 1;
+            self.delete_version += 1;
+            if let Some(m) = self.key_versions.get_mut(namespace) {
+                m.remove(key);
+            }
             let size = Self::entry_size(namespace, key, e.value.byte_len());
             self.used_bytes = self.used_bytes.saturating_sub(size);
             if let Some(nb) = self.namespace_bytes.get_mut(namespace) {
                 *nb = nb.saturating_sub(size);
             }
-            // Drop the namespace map itself when it becomes empty.
             if self.entries.get(namespace).is_some_and(|ns| ns.is_empty()) {
                 self.entries.remove(namespace);
                 self.namespace_bytes.remove(namespace);
             }
-        }
-        let ns_keys = self.entries.get(namespace).map(|ns| ns.len()).unwrap_or(0);
-        let ns_bytes = self.namespace_bytes.get(namespace).copied().unwrap_or(0);
-        let m = StoreMetrics {
-            namespace: namespace.to_owned(),
-            ns_keys,
-            ns_bytes,
-            total_bytes: self.used_bytes,
+            self.global.adjust(namespace, size, 0, -1)
+        } else {
+            self.global.snapshot_ns(namespace)
         };
         (removed, m)
     }
@@ -681,7 +938,6 @@ impl Db {
         entry
     }
 
-    /// Total number of non-expired keys across all namespaces.
     pub(crate) fn total_keys(&self) -> usize {
         self.entries
             .values()
@@ -689,49 +945,55 @@ impl Db {
             .sum()
     }
 
-    /// Flush all entries across all namespaces.
     pub(crate) fn flush_all(&mut self) {
+        self.clear_local();
+        self.global.reset_all();
+    }
+
+    fn clear_local(&mut self) {
         self.entries.clear();
         self.used_bytes = 0;
         self.namespace_bytes.clear();
         self.ear_pending.clear();
         self.write_version += 1;
+        self.flush_version += 1;
         self.key_versions.clear();
-        metrics::gauge!("kvns_memory_used_bytes_total").set(0.0);
     }
 }
 
-/// The classic store, sharded into `N` independently-locked `Db` partitions.
-///
-/// A key's `(namespace, local_key)` hash selects exactly one shard, so
-/// single-key commands contend only with other commands touching the same
-/// shard — replacing the former single global write lock. Each shard is a full
-/// `Db` (all data types, WATCH versioning, EAR, eviction), so single-key
-/// command bodies operate on `&mut Db` exactly as before.
-///
-/// Memory limit is divided evenly across shards (`limit / N`). With even key
-/// distribution this approximates a global limit; eviction runs per shard.
-/// Multi-key and global commands (MSET, RENAME, KEYS, FLUSHDB, persistence,
-/// …) lock the relevant shards — or all of them, in index order to avoid
-/// deadlock — via [`StoreShards::write_all`] / [`StoreShards::read_all`].
 pub(crate) struct StoreShards {
     shards: Box<[RwLock<Db>]>,
     hasher: RandomState,
+    global: Arc<GlobalAccounting>,
+    exec_gate: tokio::sync::RwLock<()>,
 }
 
 impl StoreShards {
     pub(crate) fn new(memory_limit: usize, shard_count: usize) -> Self {
         let n = shard_count.max(1);
-        // Split the global budget across shards; never zero.
-        let per_shard_limit = (memory_limit / n).max(1);
+        let global = Arc::new(GlobalAccounting::new(memory_limit));
         let shards = (0..n)
-            .map(|_| RwLock::new(Db::new(per_shard_limit)))
+            .map(|_| RwLock::new(Db::with_global(Arc::clone(&global))))
             .collect::<Vec<_>>()
             .into_boxed_slice();
         Self {
             shards,
             hasher: RandomState::new(),
+            global,
+            exec_gate: tokio::sync::RwLock::new(()),
         }
+    }
+
+    pub(crate) async fn enter_command(&self) -> tokio::sync::RwLockReadGuard<'_, ()> {
+        self.exec_gate.read().await
+    }
+
+    pub(crate) async fn enter_exec(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+        self.exec_gate.write().await
+    }
+
+    pub(crate) fn metric_namespace(&self, namespace: &str) -> String {
+        self.global.metric_namespace(namespace)
     }
 
     /// Apply eviction configuration to every shard.
@@ -789,28 +1051,23 @@ impl StoreShards {
         self.shards.iter().map(|s| s.read()).collect()
     }
 
-    /// WATCH/EXEC helper: current write-version of `(ns, key)` from its shard.
-    pub(crate) fn key_version(&self, ns: impl AsRef<str>, key: impl AsRef<str>) -> u64 {
+    pub(crate) fn watch_stamp(&self, ns: impl AsRef<str>, key: impl AsRef<str>) -> WatchStamp {
         let (ns, key) = (ns.as_ref(), key.as_ref());
-        self.read_shard(ns, key).key_version(ns, key)
+        self.read_shard(ns, key).watch_stamp(ns, key)
     }
 
-    /// Total bytes used across all shards.
     pub(crate) fn used_bytes(&self) -> usize {
-        self.shards.iter().map(|s| s.read().used_bytes).sum()
+        self.global.used_bytes()
     }
 
-    /// Total non-expired keys across all shards.
     pub(crate) fn total_keys(&self) -> usize {
         self.shards.iter().map(|s| s.read().total_keys()).sum()
     }
 
-    /// Merge every shard's entries into a single `namespace -> key -> Entry`
-    /// map (used for persistence snapshots). Acquires shards one at a time.
     pub(crate) fn snapshot_entries(&self) -> HashMap<String, HashMap<String, Entry>> {
+        let guards = self.read_all();
         let mut out: HashMap<String, HashMap<String, Entry>> = HashMap::new();
-        for shard in self.shards.iter() {
-            let db = shard.read();
+        for db in &guards {
             for (ns, ns_map) in &db.entries {
                 let dst = out.entry(ns.clone()).or_default();
                 for (key, entry) in ns_map {
@@ -821,8 +1078,6 @@ impl StoreShards {
         out
     }
 
-    /// Distribute a flat `namespace -> key -> Entry` map (e.g. loaded from disk)
-    /// into the appropriate shards. Used at startup.
     pub(crate) fn load_entries(&self, entries: HashMap<String, HashMap<String, Entry>>) {
         for (ns, ns_map) in entries {
             for (key, entry) in ns_map {
@@ -832,11 +1087,13 @@ impl StoreShards {
         }
     }
 
-    /// Clear every shard (FLUSHALL / FLUSHDB).
     pub(crate) fn flush_all(&self) {
-        for shard in self.shards.iter() {
-            shard.write().flush_all();
+        let mut guards = self.write_all();
+        for db in &mut guards {
+            db.clear_local();
         }
+        drop(guards);
+        self.global.reset_all();
     }
 }
 
@@ -954,14 +1211,22 @@ mod tests {
     }
 
     #[test]
-    fn evict_for_write_returns_false_below_threshold() {
-        // threshold=1.0 → threshold_bytes=100; used_bytes=6 < 100 → no eviction
+    fn evict_for_write_at_default_threshold_evicts_when_write_crosses_limit() {
         let mut db = make_db_with_eviction(100, 1.0, EvictionPolicy::Lfu);
-        // "ns"(2) + "a"(1) + "vvv"(3) = 6
         db.put("ns", "a", Entry::new(b"vvv".to_vec(), None));
         assert_eq!(db.used_bytes, 6);
-        // net_delta=100: 6+100=106 > 100, but used_bytes=6 < threshold_bytes=100
-        assert!(!db.evict_for_write("ns", 100));
+        assert!(db.evict_for_write("ns", 100));
+        assert!(!db.entries.contains_key("ns"));
+    }
+
+    #[test]
+    fn evict_for_write_proactive_threshold_triggers_before_hard_limit() {
+        let mut db = make_db_with_eviction(100, 0.8, EvictionPolicy::Lfu);
+        db.put("ns", "a", Entry::new(vec![b'x'; 70], None));
+        assert!(db.should_trigger_eviction("ns", 20));
+        assert!(!db.should_trigger_eviction("ns", 5));
+        assert!(db.evict_for_write("ns", 20));
+        assert!(!db.entries.contains_key("ns"));
     }
 
     #[test]
@@ -1139,5 +1404,22 @@ mod tests {
         db.mark_ear("ns", "k");
         db.flush_all();
         assert!(db.ear_pending.is_empty());
+    }
+
+    #[test]
+    fn metric_namespace_cardinality_caps_overflow_to_other() {
+        let global = GlobalAccounting::new(1024 * 1024);
+        for i in 0..MAX_METRIC_NAMESPACES {
+            let ns = format!("ns{i}");
+            let m = global.adjust(&ns, 0, 10, 1);
+            assert_eq!(m.namespace, ns);
+        }
+        let overflow = global.adjust("overflow_ns", 0, 10, 1);
+        assert_eq!(overflow.namespace, OVERFLOW_METRIC_NAMESPACE);
+        assert_eq!(
+            global.metric_namespace("another_overflow"),
+            OVERFLOW_METRIC_NAMESPACE
+        );
+        assert_eq!(global.metric_namespace("ns0"), "ns0");
     }
 }
