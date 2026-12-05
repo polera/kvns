@@ -204,6 +204,14 @@ async fn expire_if_deadline_matches(store: &Store, event: ExpiryEvent) {
     {
         debug!(namespace = %event.ns, key = %event.key, "expiring key");
         db.delete(&event.ns, &event.key);
+        drop(db);
+        let metric_ns = store.metric_namespace(&event.ns);
+        metrics::counter!(
+            "kvns_expirations_total",
+            "namespace" => metric_ns,
+            "mode" => "active"
+        )
+        .increment(1);
     }
 }
 
@@ -211,7 +219,7 @@ async fn expire_if_deadline_matches(store: &Store, event: ExpiryEvent) {
 
 const EAR_SWEEP_INTERVAL_SECS: u64 = 1;
 
-pub(crate) async fn run_ear_sweep(store: Store) {
+pub async fn run_ear_sweep(store: Store) {
     let mut interval =
         tokio::time::interval(tokio::time::Duration::from_secs(EAR_SWEEP_INTERVAL_SECS));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

@@ -1,90 +1,122 @@
+use std::sync::Arc;
 use std::time::Duration;
 
+use crate::auth::AuthConfig;
 use crate::resp::RespLimits;
-use crate::sharded::ShardedStore;
 use crate::store::Store;
 
-#[cfg(not(target_os = "linux"))]
-use crate::commands::{ConnState, dispatch as dispatch_classic, encode_pubsub_message};
-#[cfg(not(target_os = "linux"))]
+use crate::commands::{ConnState, dispatch, encode_pubsub_message};
 use crate::pubsub::{PubSubHub, PubSubMessage};
-#[cfg(not(target_os = "linux"))]
 use crate::resp::{ArgBuf, parse_resp_sync};
-#[cfg(not(target_os = "linux"))]
-use crate::sharded::dispatch as dispatch_sharded_sync;
-#[cfg(not(target_os = "linux"))]
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(not(target_os = "linux"))]
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
-#[cfg(not(target_os = "linux"))]
-use tokio::net::TcpStream;
-#[cfg(not(target_os = "linux"))]
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter, WriteHalf};
 use tokio::sync::{OwnedSemaphorePermit, mpsc};
-#[cfg(not(target_os = "linux"))]
 use tracing::debug;
 
 #[derive(Clone)]
-pub(crate) enum Backend {
-    Classic(Store),
-    Sharded(ShardedStore),
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct ServerLimits {
+pub struct ServerLimits {
     pub resp: RespLimits,
     pub idle_timeout: Option<Duration>,
     pub write_timeout: Option<Duration>,
     pub enable_debug: bool,
+    pub auth: Arc<AuthConfig>,
 }
 
-#[cfg(not(target_os = "linux"))]
 static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 
-#[cfg(not(target_os = "linux"))]
 const READ_BUF_CAP: usize = 64 * 1024;
-#[cfg(not(target_os = "linux"))]
 const WRITE_BUF_CAP: usize = 64 * 1024;
 
-#[cfg(not(target_os = "linux"))]
-async fn write_all_with_timeout(
-    writer: &mut BufWriter<tokio::net::tcp::OwnedWriteHalf>,
+struct ActiveConnectionGuard;
+
+impl ActiveConnectionGuard {
+    fn new() -> Self {
+        metrics::counter!("kvns_connections_accepted_total").increment(1);
+        metrics::gauge!("kvns_connections_active").increment(1.0);
+        Self
+    }
+}
+
+impl Drop for ActiveConnectionGuard {
+    fn drop(&mut self) {
+        metrics::gauge!("kvns_connections_active").decrement(1.0);
+    }
+}
+
+async fn write_all_with_timeout<S: AsyncWrite + Unpin>(
+    writer: &mut BufWriter<WriteHalf<S>>,
     data: &[u8],
     timeout: Option<Duration>,
 ) -> bool {
     match timeout {
-        Some(dur) => matches!(
-            tokio::time::timeout(dur, writer.write_all(data)).await,
-            Ok(Ok(()))
-        ),
-        None => writer.write_all(data).await.is_ok(),
+        Some(dur) => match tokio::time::timeout(dur, writer.write_all(data)).await {
+            Ok(Ok(())) => true,
+            Ok(Err(_)) => {
+                metrics::counter!("kvns_connection_errors_total", "reason" => "write_error")
+                    .increment(1);
+                false
+            }
+            Err(_) => {
+                metrics::counter!("kvns_connection_errors_total", "reason" => "write_timeout")
+                    .increment(1);
+                false
+            }
+        },
+        None => match writer.write_all(data).await {
+            Ok(()) => true,
+            Err(_) => {
+                metrics::counter!("kvns_connection_errors_total", "reason" => "write_error")
+                    .increment(1);
+                false
+            }
+        },
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-async fn flush_with_timeout(
-    writer: &mut BufWriter<tokio::net::tcp::OwnedWriteHalf>,
+async fn flush_with_timeout<S: AsyncWrite + Unpin>(
+    writer: &mut BufWriter<WriteHalf<S>>,
     timeout: Option<Duration>,
 ) -> bool {
     match timeout {
-        Some(dur) => matches!(tokio::time::timeout(dur, writer.flush()).await, Ok(Ok(()))),
-        None => writer.flush().await.is_ok(),
+        Some(dur) => match tokio::time::timeout(dur, writer.flush()).await {
+            Ok(Ok(())) => true,
+            Ok(Err(_)) => {
+                metrics::counter!("kvns_connection_errors_total", "reason" => "write_error")
+                    .increment(1);
+                false
+            }
+            Err(_) => {
+                metrics::counter!("kvns_connection_errors_total", "reason" => "write_timeout")
+                    .increment(1);
+                false
+            }
+        },
+        None => match writer.flush().await {
+            Ok(()) => true,
+            Err(_) => {
+                metrics::counter!("kvns_connection_errors_total", "reason" => "write_error")
+                    .increment(1);
+                false
+            }
+        },
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-pub(crate) async fn handle_connection(
-    stream: TcpStream,
-    backend: Backend,
+pub async fn handle_connection<S>(
+    stream: S,
+    store: Store,
     limits: ServerLimits,
     _permit: OwnedSemaphorePermit,
     hub: PubSubHub,
-) {
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let _conn_guard = ActiveConnectionGuard::new();
     let client_id = NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
-    let mut conn = ConnState::with_debug(client_id, limits.enable_debug);
+    let mut conn = ConnState::with_config(client_id, limits.enable_debug, Arc::clone(&limits.auth));
     let mut pubsub_rx: Option<mpsc::Receiver<PubSubMessage>> = None;
 
-    let _ = stream.set_nodelay(true);
-    let (mut read_half, write_half) = stream.into_split();
+    let (mut read_half, write_half) = tokio::io::split(stream);
     let mut writer = BufWriter::with_capacity(WRITE_BUF_CAP, write_half);
 
     let max_accum_bytes = limits
@@ -108,14 +140,7 @@ pub(crate) async fn handle_connection(
                     if args.is_empty() {
                         continue;
                     }
-                    let (response, quit) = match &backend {
-                        Backend::Classic(store) => {
-                            dispatch_classic(args.as_slice(), store, &mut conn, &hub).await
-                        }
-                        Backend::Sharded(store) => {
-                            dispatch_sharded_sync(args.as_mut_slice(), store)
-                        }
-                    };
+                    let (response, quit) = dispatch(args.as_slice(), &store, &mut conn, &hub).await;
                     if pubsub_rx.is_none() {
                         pubsub_rx = conn.pubsub_rx_slot.take();
                     }
@@ -136,6 +161,8 @@ pub(crate) async fn handle_connection(
                 }
                 Ok(None) => break,
                 Err(e) => {
+                    metrics::counter!("kvns_connection_errors_total", "reason" => "parse_error")
+                        .increment(1);
                     debug!(error = %e, "parse error, closing connection");
                     break 'conn;
                 }
@@ -151,6 +178,8 @@ pub(crate) async fn handle_connection(
         }
 
         if accum.len().saturating_sub(head) > max_accum_bytes {
+            metrics::counter!("kvns_connection_errors_total", "reason" => "buffer_limit")
+                .increment(1);
             debug!("connection accumulation buffer limit exceeded, closing connection");
             break;
         }
@@ -166,12 +195,16 @@ pub(crate) async fn handle_connection(
                         Ok(0) => break,
                         Ok(n) => {
                             if accum.len().saturating_sub(head).saturating_add(n) > max_accum_bytes {
+                                metrics::counter!("kvns_connection_errors_total", "reason" => "buffer_limit")
+                                    .increment(1);
                                 debug!("connection accumulation buffer limit exceeded, closing connection");
                                 break;
                             }
                             accum.extend_from_slice(&read_chunk[..n]);
                         }
                         Err(e) => {
+                            metrics::counter!("kvns_connection_errors_total", "reason" => "read_error")
+                                .increment(1);
                             debug!(error = %e, "read error, closing connection");
                             break;
                         }
@@ -199,6 +232,8 @@ pub(crate) async fn handle_connection(
                 {
                     Ok(res) => res,
                     Err(_) => {
+                        metrics::counter!("kvns_connection_errors_total", "reason" => "idle_timeout")
+                            .increment(1);
                         debug!("connection idle timeout reached, closing connection");
                         break;
                     }
@@ -209,12 +244,16 @@ pub(crate) async fn handle_connection(
                 Ok(0) => break,
                 Ok(n) => {
                     if accum.len().saturating_sub(head).saturating_add(n) > max_accum_bytes {
+                        metrics::counter!("kvns_connection_errors_total", "reason" => "buffer_limit")
+                            .increment(1);
                         debug!("connection accumulation buffer limit exceeded, closing connection");
                         break;
                     }
                     accum.extend_from_slice(&read_chunk[..n]);
                 }
                 Err(e) => {
+                    metrics::counter!("kvns_connection_errors_total", "reason" => "read_error")
+                        .increment(1);
                     debug!(error = %e, "read error, closing connection");
                     break;
                 }
@@ -225,21 +264,19 @@ pub(crate) async fn handle_connection(
     hub.write().await.remove_client(client_id);
 }
 
-#[cfg(all(test, not(target_os = "linux")))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::DEFAULT_MEMORY_LIMIT;
     use crate::pubsub::new_hub;
     use crate::store::StoreShards;
-    use std::sync::Arc;
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::Semaphore;
 
     async fn spawn_test_server(limits: ServerLimits) -> (std::net::SocketAddr, PubSubHub) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let store = Arc::new(StoreShards::new(DEFAULT_MEMORY_LIMIT, 4));
-        let backend = Backend::Classic(store);
         let hub = new_hub();
         let sem = Arc::new(Semaphore::new(16));
         let hub_clone = hub.clone();
@@ -249,8 +286,8 @@ mod tests {
                 let permit = Arc::clone(&sem).try_acquire_owned().unwrap();
                 tokio::spawn(handle_connection(
                     stream,
-                    backend.clone(),
-                    limits,
+                    Arc::clone(&store),
+                    limits.clone(),
                     permit,
                     hub_clone.clone(),
                 ));
@@ -267,6 +304,7 @@ mod tests {
             idle_timeout: Some(Duration::from_secs(5)),
             write_timeout: Some(Duration::from_secs(5)),
             enable_debug: false,
+            auth: Arc::new(AuthConfig::default()),
         };
         let (addr, hub) = spawn_test_server(limits).await;
         let mut client = TcpStream::connect(addr).await.unwrap();
@@ -300,6 +338,7 @@ mod tests {
             idle_timeout: Some(Duration::from_millis(50)),
             write_timeout: Some(Duration::from_secs(5)),
             enable_debug: false,
+            auth: Arc::new(AuthConfig::default()),
         };
         let (addr, _) = spawn_test_server(limits).await;
         let mut client = TcpStream::connect(addr).await.unwrap();
@@ -322,6 +361,7 @@ mod tests {
             idle_timeout: Some(Duration::from_secs(5)),
             write_timeout: Some(Duration::from_secs(5)),
             enable_debug: false,
+            auth: Arc::new(AuthConfig::default()),
         };
         let (addr, _) = spawn_test_server(limits).await;
         let mut client = TcpStream::connect(addr).await.unwrap();

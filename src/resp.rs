@@ -9,7 +9,7 @@ use crate::config::{
 };
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct RespLimits {
+pub struct RespLimits {
     pub max_array_len: usize,
     pub max_bulk_len: usize,
     pub max_inline_len: usize,
@@ -30,13 +30,13 @@ impl Default for RespLimits {
 const MAX_RETAINED_SLOT_CAP: usize = 64 * 1024;
 const MAX_RETAINED_SLOTS: usize = 64;
 
-pub(crate) struct ArgBuf {
+pub struct ArgBuf {
     slots: Vec<Vec<u8>>,
     len: usize,
 }
 
 impl ArgBuf {
-    pub(crate) fn with_capacity(cap: usize) -> Self {
+    pub fn with_capacity(cap: usize) -> Self {
         Self {
             slots: Vec::with_capacity(cap),
             len: 0,
@@ -61,12 +61,8 @@ impl ArgBuf {
         self.len == 0
     }
 
-    pub(crate) fn as_slice(&self) -> &[Vec<u8>] {
+    pub fn as_slice(&self) -> &[Vec<u8>] {
         &self.slots[..self.len]
-    }
-
-    pub(crate) fn as_mut_slice(&mut self) -> &mut [Vec<u8>] {
-        &mut self.slots[..self.len]
     }
 
     fn set_slot(&mut self, idx: usize, data: &[u8]) {
@@ -398,6 +394,18 @@ pub(crate) fn resp_err(msg: &str) -> Cow<'static, [u8]> {
 pub(crate) fn resp_wrongtype() -> Cow<'static, [u8]> {
     Cow::Borrowed(b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
 }
+#[inline]
+pub(crate) fn resp_err_noauth() -> Cow<'static, [u8]> {
+    Cow::Borrowed(b"-NOAUTH Authentication required.\r\n")
+}
+#[inline]
+pub(crate) fn resp_err_wrongpass() -> Cow<'static, [u8]> {
+    Cow::Borrowed(b"-WRONGPASS invalid username-password pair or user is disabled.\r\n")
+}
+#[inline]
+pub(crate) fn resp_err_noperm() -> Cow<'static, [u8]> {
+    Cow::Borrowed(b"-NOPERM this user has no permissions to run this command\r\n")
+}
 
 // Pre-formatted "-ERR <msg>\r\n" responses for frequently-returned errors.
 // Each returns a borrowed `Cow`, avoiding the `format!` allocation in
@@ -466,7 +474,7 @@ pub(crate) fn append_bulk(out: &mut Vec<u8>, data: &[u8]) {
     out.extend_from_slice(b"\r\n");
 }
 
-pub(crate) fn resp_bulk(data: &[u8]) -> Cow<'static, [u8]> {
+pub fn resp_bulk(data: &[u8]) -> Cow<'static, [u8]> {
     let mut out = Vec::with_capacity(data.len() + 32);
     append_bulk(&mut out, data);
     Cow::Owned(out)
@@ -673,7 +681,7 @@ fn sync_read_bulks(
     Ok(Some(pos))
 }
 
-pub(crate) fn parse_resp_sync(
+pub fn parse_resp_sync(
     buf: &[u8],
     limits: RespLimits,
     out: &mut ArgBuf,

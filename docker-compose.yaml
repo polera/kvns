@@ -14,7 +14,7 @@ services:
       KVNS_PORT: 6480
       KVNS_METRICS_HOST: 0.0.0.0
       KVNS_METRICS_PORT: 9090
-      KVNS_PERSIST_PATH: /data/kvns.db
+      KVNS_DATA_DIR: /data/kvns
     volumes:
       - kvns-data:/data
 

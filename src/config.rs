@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 
-pub const DEFAULT_MEMORY_LIMIT: usize = 1_073_741_824; // 1 GiB
-pub const DEFAULT_PERSIST_INTERVAL_SECS: u64 = 300; // 5 minutes
+pub const DEFAULT_MEMORY_LIMIT: usize = 1_073_741_824;
+pub const DEFAULT_DATA_DIR: &str = "kvns-data";
+pub const DEFAULT_PERSIST_INTERVAL_SECS: u64 = 300;
 pub const DEFAULT_MEMORY_CLAMP_LIMIT: usize = 70; // 70%
 pub const DEFAULT_MAX_CLIENTS: usize = 10_000;
 pub const DEFAULT_MAX_RESP_ARGS: usize = 1_024;
@@ -10,6 +11,7 @@ pub const DEFAULT_MAX_RESP_INLINE_LEN: usize = 64 * 1024;
 pub const DEFAULT_MAX_RESP_CMD_BYTES: usize = 32 * 1024 * 1024;
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
 pub const DEFAULT_WRITE_TIMEOUT_SECS: u64 = 30;
+pub const DEFAULT_SHUTDOWN_DRAIN_SECS: u64 = 15;
 pub const DEFAULT_ENABLE_DEBUG: bool = false;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -21,9 +23,15 @@ pub enum EvictionPolicy {
     /// Most-frequently-used: evict highest-hit keys first.
     Mfu,
     ExpireAfterRead,
+    TierLfu,
+    TierMfu,
 }
 
 impl EvictionPolicy {
+    pub fn is_tiered(self) -> bool {
+        matches!(self, EvictionPolicy::TierLfu | EvictionPolicy::TierMfu)
+    }
+
     fn from_str(s: &str) -> Option<Self> {
         match s.to_ascii_lowercase().as_str() {
             "lfu" => Some(EvictionPolicy::Lfu),
@@ -32,6 +40,27 @@ impl EvictionPolicy {
             "ear" | "expire_after_read" | "expireafterread" => {
                 Some(EvictionPolicy::ExpireAfterRead)
             }
+            "tier-lfu" | "tier_lfu" | "tierlfu" => Some(EvictionPolicy::TierLfu),
+            "tier-mfu" | "tier_mfu" | "tiermfu" => Some(EvictionPolicy::TierMfu),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum WalSyncMode {
+    #[default]
+    Buffer,
+    SyncData,
+    SyncAll,
+}
+
+impl WalSyncMode {
+    fn from_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "buffer" | "none" => Some(WalSyncMode::Buffer),
+            "sync_data" | "sync-data" | "syncdata" => Some(WalSyncMode::SyncData),
+            "sync_all" | "sync-all" | "syncall" => Some(WalSyncMode::SyncAll),
             _ => None,
         }
     }
@@ -44,7 +73,16 @@ pub enum ConfigError {
     /// `KVNS_EVICTION_POLICY` was set to an unrecognised value.
     InvalidEvictionPolicy(String),
     /// A `namespace:policy` pair in `KVNS_NS_EVICTION` named an unknown policy.
-    InvalidNsEvictionPolicy { namespace: String, policy: String },
+    InvalidNsEvictionPolicy {
+        namespace: String,
+        policy: String,
+    },
+    InvalidWalSyncMode(String),
+    TieredEvictionRequiresDataDir,
+    InvalidNsToken(String),
+    DuplicateAuthToken,
+    IncompleteTlsConfig,
+    InvalidNsMemoryLimit(String),
 }
 
 impl std::fmt::Display for ConfigError {
@@ -52,12 +90,36 @@ impl std::fmt::Display for ConfigError {
         match self {
             ConfigError::InvalidEvictionPolicy(value) => write!(
                 f,
-                "invalid KVNS_EVICTION_POLICY {value:?}; expected one of: none, lfu, mfu, ear"
+                "invalid KVNS_EVICTION_POLICY {value:?}; expected one of: none, lfu, mfu, ear, tier-lfu, tier-mfu"
             ),
             ConfigError::InvalidNsEvictionPolicy { namespace, policy } => write!(
                 f,
                 "invalid eviction policy {policy:?} for namespace {namespace:?} in \
-                 KVNS_NS_EVICTION; expected one of: none, lfu, mfu, ear"
+                 KVNS_NS_EVICTION; expected one of: none, lfu, mfu, ear, tier-lfu, tier-mfu"
+            ),
+            ConfigError::InvalidWalSyncMode(value) => write!(
+                f,
+                "invalid KVNS_WAL_SYNC {value:?}; expected one of: buffer, sync_data, sync_all"
+            ),
+            ConfigError::TieredEvictionRequiresDataDir => write!(
+                f,
+                "tiered eviction policies (tier-lfu, tier-mfu) require KVNS_DATA_DIR to be set"
+            ),
+            ConfigError::InvalidNsToken(pair) => write!(
+                f,
+                "invalid entry {pair:?} in KVNS_NS_TOKENS; expected non-empty namespace:token pairs"
+            ),
+            ConfigError::DuplicateAuthToken => write!(
+                f,
+                "duplicate auth token across KVNS_REQUIREPASS and KVNS_NS_TOKENS"
+            ),
+            ConfigError::IncompleteTlsConfig => write!(
+                f,
+                "both KVNS_TLS_CERT and KVNS_TLS_KEY must be set to enable TLS"
+            ),
+            ConfigError::InvalidNsMemoryLimit(pair) => write!(
+                f,
+                "invalid entry {pair:?} in KVNS_NS_MEMORY_LIMIT; expected namespace:bytes (e.g. tenant1:256Mi)"
             ),
         }
     }
@@ -76,15 +138,14 @@ pub struct Config {
     pub persist_path: Option<String>,
     /// How often (in seconds) to flush the store to disk when persistence is enabled.
     pub persist_interval_secs: u64,
+    pub data_dir: Option<String>,
+    pub wal_sync: WalSyncMode,
     /// Fraction of `memory_limit` at which eviction triggers (0.0–1.0). Default: 1.0.
     pub eviction_threshold: f64,
     /// Global eviction policy. Default: `None` (disabled).
     pub eviction_policy: EvictionPolicy,
-    /// Per-namespace eviction policy overrides.
     pub namespace_eviction_policies: HashMap<String, EvictionPolicy>,
-    /// Route supported commands through the experimental sharded backend.
-    pub sharded_mode: bool,
-    /// Number of lock shards in sharded mode.
+    pub namespace_memory_limits: HashMap<String, usize>,
     pub shard_count: usize,
     /// When true, entry values are wrapped in `Arc` so periodic persistence
     /// snapshots clone pointers rather than deep-copying payload bytes.
@@ -101,7 +162,14 @@ pub struct Config {
     pub max_resp_cmd_bytes: usize,
     pub idle_timeout_secs: u64,
     pub write_timeout_secs: u64,
+    pub shutdown_drain_secs: u64,
     pub enable_debug: bool,
+    pub requirepass: Option<String>,
+    pub namespace_tokens: HashMap<String, String>,
+    pub tls_cert: Option<String>,
+    pub tls_key: Option<String>,
+    pub replica_of: Option<(String, u16)>,
+    pub replica_auth: Option<String>,
 }
 
 impl Default for Config {
@@ -117,10 +185,12 @@ impl Default for Config {
             metrics_host: "0.0.0.0".to_string(),
             persist_path: None,
             persist_interval_secs: DEFAULT_PERSIST_INTERVAL_SECS,
+            data_dir: Some(DEFAULT_DATA_DIR.to_string()),
+            wal_sync: WalSyncMode::Buffer,
             eviction_threshold: 1.0,
             eviction_policy: EvictionPolicy::None,
             namespace_eviction_policies: HashMap::new(),
-            sharded_mode: false,
+            namespace_memory_limits: HashMap::new(),
             shard_count: shard_count.max(1),
             shared_values: true,
             max_clients: DEFAULT_MAX_CLIENTS,
@@ -130,7 +200,14 @@ impl Default for Config {
             max_resp_cmd_bytes: DEFAULT_MAX_RESP_CMD_BYTES,
             idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS,
             write_timeout_secs: DEFAULT_WRITE_TIMEOUT_SECS,
+            shutdown_drain_secs: DEFAULT_SHUTDOWN_DRAIN_SECS,
             enable_debug: DEFAULT_ENABLE_DEBUG,
+            requirepass: None,
+            namespace_tokens: HashMap::new(),
+            tls_cert: None,
+            tls_key: None,
+            replica_of: None,
+            replica_auth: None,
         }
     }
 }
@@ -157,11 +234,6 @@ impl Config {
             std::env::var("KVNS_EVICTION_POLICY").ok().as_deref(),
             std::env::var("KVNS_NS_EVICTION").ok().as_deref(),
         )?;
-        cfg.sharded_mode = std::env::var("KVNS_SHARDED_MODE")
-            .ok()
-            .as_deref()
-            .and_then(Self::parse_bool)
-            .unwrap_or(cfg.sharded_mode);
         cfg.shard_count = Self::env_parse("KVNS_SHARD_COUNT", cfg.shard_count, |v| *v > 0);
         cfg.shared_values = std::env::var("KVNS_SHARED_VALUES")
             .ok()
@@ -184,12 +256,175 @@ impl Config {
             Self::env_parse("KVNS_IDLE_TIMEOUT", cfg.idle_timeout_secs, |_| true);
         cfg.write_timeout_secs =
             Self::env_parse("KVNS_WRITE_TIMEOUT", cfg.write_timeout_secs, |_| true);
+        cfg.shutdown_drain_secs =
+            Self::env_parse("KVNS_SHUTDOWN_DRAIN_SECS", cfg.shutdown_drain_secs, |_| {
+                true
+            });
         cfg.enable_debug = std::env::var("KVNS_ENABLE_DEBUG")
             .ok()
             .as_deref()
             .and_then(Self::parse_bool)
             .unwrap_or(cfg.enable_debug);
+        cfg.data_dir = Self::parse_data_dir(
+            std::env::var("KVNS_DATA_DIR").ok().as_deref(),
+            cfg.persist_path.is_some(),
+        );
+        if let Ok(raw) = std::env::var("KVNS_WAL_SYNC") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                cfg.wal_sync = WalSyncMode::from_str(trimmed)
+                    .ok_or_else(|| ConfigError::InvalidWalSyncMode(trimmed.to_string()))?;
+            }
+        }
+        cfg.requirepass = std::env::var("KVNS_REQUIREPASS")
+            .ok()
+            .filter(|s| !s.is_empty());
+        if let Ok(raw) = std::env::var("KVNS_NS_TOKENS") {
+            cfg.namespace_tokens = Self::parse_ns_tokens(&raw)?;
+        }
+        if let Ok(raw) = std::env::var("KVNS_NS_MEMORY_LIMIT") {
+            cfg.namespace_memory_limits = Self::parse_ns_memory_limits(&raw)?;
+        }
+        cfg.tls_cert = std::env::var("KVNS_TLS_CERT")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        cfg.tls_key = std::env::var("KVNS_TLS_KEY")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        cfg.replica_of = std::env::var("KVNS_REPLICAOF").ok().and_then(|raw| {
+            let s = raw.trim();
+            let (h, p) = s.rsplit_once(':')?;
+            let port: u16 = p.parse().ok()?;
+            if h.is_empty() || port == 0 {
+                return None;
+            }
+            Some((h.to_string(), port))
+        });
+        cfg.replica_auth = std::env::var("KVNS_REPLICA_AUTH")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| cfg.requirepass.clone());
+        cfg.validate()?;
         Ok(cfg)
+    }
+
+    fn parse_data_dir(raw: Option<&str>, persist_path_set: bool) -> Option<String> {
+        match raw {
+            Some(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty()
+                    || trimmed.eq_ignore_ascii_case("none")
+                    || trimmed.eq_ignore_ascii_case("off")
+                {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            None => {
+                if persist_path_set {
+                    None
+                } else {
+                    Some(DEFAULT_DATA_DIR.to_string())
+                }
+            }
+        }
+    }
+
+    fn parse_byte_size(raw: &str) -> Option<usize> {
+        let s = raw.trim();
+        if s.is_empty() {
+            return None;
+        }
+        let lower = s.to_ascii_lowercase();
+        let (num_str, mult): (&str, usize) = if let Some(n) = lower
+            .strip_suffix("gib")
+            .or_else(|| lower.strip_suffix("gi"))
+            .or_else(|| lower.strip_suffix("gb"))
+            .or_else(|| lower.strip_suffix('g'))
+        {
+            (n, 1024 * 1024 * 1024)
+        } else if let Some(n) = lower
+            .strip_suffix("mib")
+            .or_else(|| lower.strip_suffix("mi"))
+            .or_else(|| lower.strip_suffix("mb"))
+            .or_else(|| lower.strip_suffix('m'))
+        {
+            (n, 1024 * 1024)
+        } else if let Some(n) = lower
+            .strip_suffix("kib")
+            .or_else(|| lower.strip_suffix("ki"))
+            .or_else(|| lower.strip_suffix("kb"))
+            .or_else(|| lower.strip_suffix('k'))
+        {
+            (n, 1024)
+        } else {
+            (lower.as_str(), 1)
+        };
+        let base: usize = num_str.trim().parse().ok()?;
+        if base == 0 {
+            return None;
+        }
+        base.checked_mul(mult)
+    }
+
+    fn parse_ns_memory_limits(s: &str) -> Result<HashMap<String, usize>, ConfigError> {
+        let mut map = HashMap::new();
+        for pair in s.split(',').filter(|p| !p.trim().is_empty()) {
+            let Some((ns, raw_limit)) = pair.split_once(':') else {
+                return Err(ConfigError::InvalidNsMemoryLimit(pair.to_string()));
+            };
+            let ns = ns.trim();
+            if ns.is_empty() || ns.contains('/') {
+                return Err(ConfigError::InvalidNsMemoryLimit(pair.to_string()));
+            }
+            let bytes = Self::parse_byte_size(raw_limit)
+                .ok_or_else(|| ConfigError::InvalidNsMemoryLimit(pair.to_string()))?;
+            map.insert(ns.to_string(), bytes);
+        }
+        Ok(map)
+    }
+
+    fn parse_ns_tokens(s: &str) -> Result<HashMap<String, String>, ConfigError> {
+        let mut map = HashMap::new();
+        for pair in s.split(',').filter(|p| !p.trim().is_empty()) {
+            let Some((ns, token)) = pair.split_once(':') else {
+                return Err(ConfigError::InvalidNsToken(pair.to_string()));
+            };
+            let ns = ns.trim();
+            let token = token.trim();
+            if ns.is_empty() || token.is_empty() || ns.contains('/') {
+                return Err(ConfigError::InvalidNsToken(pair.to_string()));
+            }
+            map.insert(ns.to_string(), token.to_string());
+        }
+        Ok(map)
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let uses_tiering = self.eviction_policy.is_tiered()
+            || self
+                .namespace_eviction_policies
+                .values()
+                .any(|p| p.is_tiered());
+        if uses_tiering && self.data_dir.is_none() {
+            return Err(ConfigError::TieredEvictionRequiresDataDir);
+        }
+        if self.tls_cert.is_some() != self.tls_key.is_some() {
+            return Err(ConfigError::IncompleteTlsConfig);
+        }
+        let mut seen_tokens = std::collections::HashSet::new();
+        if let Some(pw) = self.requirepass.as_deref() {
+            seen_tokens.insert(pw);
+        }
+        for tok in self.namespace_tokens.values() {
+            if !seen_tokens.insert(tok.as_str()) {
+                return Err(ConfigError::DuplicateAuthToken);
+            }
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -236,13 +471,15 @@ impl Config {
                 .and_then(|s| s.parse::<u64>().ok())
                 .filter(|v| *v > 0)
                 .unwrap_or(defaults.persist_interval_secs),
+            data_dir: defaults.data_dir,
+            wal_sync: defaults.wal_sync,
             eviction_threshold: eviction_threshold
                 .and_then(|s| s.parse::<f64>().ok())
                 .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
                 .unwrap_or(defaults.eviction_threshold),
             eviction_policy,
             namespace_eviction_policies,
-            sharded_mode: defaults.sharded_mode,
+            namespace_memory_limits: HashMap::new(),
             shard_count: defaults.shard_count,
             shared_values: defaults.shared_values,
             max_clients: defaults.max_clients,
@@ -252,7 +489,14 @@ impl Config {
             max_resp_cmd_bytes: defaults.max_resp_cmd_bytes,
             idle_timeout_secs: defaults.idle_timeout_secs,
             write_timeout_secs: defaults.write_timeout_secs,
+            shutdown_drain_secs: defaults.shutdown_drain_secs,
             enable_debug: defaults.enable_debug,
+            requirepass: defaults.requirepass,
+            namespace_tokens: defaults.namespace_tokens,
+            tls_cert: defaults.tls_cert,
+            tls_key: defaults.tls_key,
+            replica_of: defaults.replica_of,
+            replica_auth: defaults.replica_auth,
         })
     }
 
@@ -1045,5 +1289,125 @@ mod tests {
             Config::parse_cgroup_memory_limit("536870912\n"),
             Some(536_870_912)
         );
+    }
+
+    #[test]
+    fn eviction_policy_parses_tiered_variants() {
+        assert_eq!(
+            EvictionPolicy::from_str("tier-lfu"),
+            Some(EvictionPolicy::TierLfu)
+        );
+        assert_eq!(
+            EvictionPolicy::from_str("TIER_LFU"),
+            Some(EvictionPolicy::TierLfu)
+        );
+        assert_eq!(
+            EvictionPolicy::from_str("tier-mfu"),
+            Some(EvictionPolicy::TierMfu)
+        );
+        assert_eq!(
+            EvictionPolicy::from_str("tiermfu"),
+            Some(EvictionPolicy::TierMfu)
+        );
+        assert!(EvictionPolicy::TierLfu.is_tiered());
+        assert!(EvictionPolicy::TierMfu.is_tiered());
+        assert!(!EvictionPolicy::Lfu.is_tiered());
+    }
+
+    #[test]
+    fn wal_sync_mode_parsing() {
+        assert_eq!(WalSyncMode::from_str("buffer"), Some(WalSyncMode::Buffer));
+        assert_eq!(WalSyncMode::from_str("none"), Some(WalSyncMode::Buffer));
+        assert_eq!(
+            WalSyncMode::from_str("sync_data"),
+            Some(WalSyncMode::SyncData)
+        );
+        assert_eq!(
+            WalSyncMode::from_str("sync-all"),
+            Some(WalSyncMode::SyncAll)
+        );
+        assert_eq!(WalSyncMode::from_str("unknown"), None);
+    }
+
+    #[test]
+    fn tiered_eviction_requires_data_dir() {
+        let mut cfg = Config {
+            eviction_policy: EvictionPolicy::TierLfu,
+            data_dir: None,
+            ..Config::default()
+        };
+        assert_eq!(
+            cfg.validate(),
+            Err(ConfigError::TieredEvictionRequiresDataDir)
+        );
+
+        cfg.data_dir = Some("/tmp/kvns-data".to_string());
+        assert_eq!(cfg.validate(), Ok(()));
+
+        let mut ns_cfg = Config {
+            data_dir: None,
+            ..Config::default()
+        };
+        ns_cfg
+            .namespace_eviction_policies
+            .insert("sessions".to_string(), EvictionPolicy::TierMfu);
+        assert_eq!(
+            ns_cfg.validate(),
+            Err(ConfigError::TieredEvictionRequiresDataDir)
+        );
+    }
+
+    #[test]
+    fn data_dir_defaults_to_wal_and_can_be_disabled() {
+        assert_eq!(
+            Config::parse_data_dir(None, false),
+            Some(DEFAULT_DATA_DIR.to_string())
+        );
+        assert_eq!(Config::parse_data_dir(None, true), None);
+        assert_eq!(Config::parse_data_dir(Some(""), false), None);
+        assert_eq!(Config::parse_data_dir(Some("none"), false), None);
+        assert_eq!(Config::parse_data_dir(Some("OFF"), false), None);
+        assert_eq!(
+            Config::parse_data_dir(Some("/var/lib/kvns"), true),
+            Some("/var/lib/kvns".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_ns_memory_limits_supports_suffixes_and_rejects_invalid() {
+        let parsed =
+            Config::parse_ns_memory_limits("app1:256Mi,app2:1G,app3:4096,app4:512Ki").unwrap();
+        assert_eq!(parsed.get("app1"), Some(&(256 * 1024 * 1024)));
+        assert_eq!(parsed.get("app2"), Some(&(1024 * 1024 * 1024)));
+        assert_eq!(parsed.get("app3"), Some(&4096));
+        assert_eq!(parsed.get("app4"), Some(&(512 * 1024)));
+
+        assert!(Config::parse_ns_memory_limits("app1:0").is_err());
+        assert!(Config::parse_ns_memory_limits("bad/ns:1Mi").is_err());
+        assert!(Config::parse_ns_memory_limits("missing_colon").is_err());
+        assert!(Config::parse_ns_memory_limits("app1:notanumber").is_err());
+    }
+
+    #[test]
+    fn parse_ns_tokens_and_validate_security_config() {
+        let tokens = Config::parse_ns_tokens("app1:tok1,app2:tok2,").unwrap();
+        assert_eq!(tokens.get("app1").map(String::as_str), Some("tok1"));
+        assert_eq!(tokens.get("app2").map(String::as_str), Some("tok2"));
+        assert!(Config::parse_ns_tokens("badpair").is_err());
+        assert!(Config::parse_ns_tokens("a/b:tok").is_err());
+        assert!(Config::parse_ns_tokens(":tok").is_err());
+
+        let dup_cfg = Config {
+            requirepass: Some("shared".to_string()),
+            namespace_tokens: HashMap::from([("app1".to_string(), "shared".to_string())]),
+            ..Config::default()
+        };
+        assert_eq!(dup_cfg.validate(), Err(ConfigError::DuplicateAuthToken));
+
+        let half_tls = Config {
+            tls_cert: Some("/tmp/cert.pem".to_string()),
+            ..Config::default()
+        };
+        assert_eq!(half_tls.validate(), Err(ConfigError::IncompleteTlsConfig));
     }
 }

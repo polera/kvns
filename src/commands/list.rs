@@ -75,6 +75,7 @@ async fn list_push(
     let m = db.record_entry_mutation(&ns, &key, existing_byte_len, Some(new_byte_len));
     drop(db);
     m.emit();
+    store.notify_key(&ns, &key);
     resp_usize(len)
 }
 
@@ -728,6 +729,9 @@ pub(super) async fn cmd_lmove(args: &[Vec<u8>], store: &Store) -> std::borrow::C
         for m in metrics {
             m.emit();
         }
+        if !resp.starts_with(b"-") && resp.as_ref() != b"$-1\r\n" {
+            store.notify_key(&dst_ns, &dst_key);
+        }
         resp
     } else {
         let mut guards = store.write_all();
@@ -744,6 +748,9 @@ pub(super) async fn cmd_lmove(args: &[Vec<u8>], store: &Store) -> std::borrow::C
         drop(guards);
         for m in metrics {
             m.emit();
+        }
+        if !resp.starts_with(b"-") && resp.as_ref() != b"$-1\r\n" {
+            store.notify_key(&dst_ns, &dst_key);
         }
         resp
     }
@@ -1036,6 +1043,176 @@ fn lmove_inner(
     (result, vec![m1, m2])
 }
 
-// ═══════════════════════════════════════════════════════════════════════════════
-// HASH COMMANDS
-// ═══════════════════════════════════════════════════════════════════════════════
+pub(super) async fn wait_any_notified(
+    futs: &mut [std::pin::Pin<Box<tokio::sync::futures::Notified<'_>>>],
+) {
+    use std::future::Future;
+    use std::task::Poll;
+
+    std::future::poll_fn(|cx| {
+        for fut in futs.iter_mut() {
+            if fut.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(());
+            }
+        }
+        Poll::Pending
+    })
+    .await;
+}
+
+fn try_pop_blocking_keys(
+    keys: &[(&[u8], String, String)],
+    store: &Store,
+    front: bool,
+    strip_prefix: Option<&[u8]>,
+) -> Option<std::borrow::Cow<'static, [u8]>> {
+    for (raw_key, ns, key) in keys {
+        let mut db = store.write_shard(ns, key);
+        db.purge_if_expired(ns, key);
+        let popped = match db
+            .entries
+            .get_mut::<str>(ns.as_str())
+            .and_then(|m| m.get_mut::<str>(key.as_str()))
+        {
+            None => None,
+            Some(entry) => match entry.value_mut() {
+                Value::List(list) => {
+                    let old_len: usize = list.iter().map(|v| v.len()).sum();
+                    let val = if front {
+                        list.pop_front()
+                    } else {
+                        list.pop_back()
+                    };
+                    match val {
+                        Some(v) => {
+                            let new_len =
+                                (!list.is_empty()).then(|| list.iter().map(|x| x.len()).sum());
+                            Some((v, old_len, new_len))
+                        }
+                        None => None,
+                    }
+                }
+                _ => return Some(resp_wrongtype()),
+            },
+        };
+        if let Some((val, old_len, new_len)) = popped {
+            let m = db.record_entry_mutation(ns, key, Some(old_len), new_len);
+            drop(db);
+            m.emit();
+            let display_key = match strip_prefix {
+                Some(prefix) if raw_key.starts_with(prefix) => &raw_key[prefix.len()..],
+                _ => *raw_key,
+            };
+            let mut out = Vec::new();
+            append_array_header(&mut out, 2);
+            append_bulk(&mut out, display_key);
+            append_bulk(&mut out, &val);
+            return Some(std::borrow::Cow::Owned(out));
+        }
+    }
+    None
+}
+
+async fn cmd_blocking_pop(
+    args: &[Vec<u8>],
+    store: &Store,
+    front: bool,
+    pinned_ns: Option<&str>,
+    in_tx: bool,
+) -> std::borrow::Cow<'static, [u8]> {
+    if args.len() < 3 {
+        return wrong_args(&args[0]);
+    }
+    let timeout_secs: f64 = match std::str::from_utf8(args.last().expect("len >= 3"))
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok())
+    {
+        Some(v) if v.is_finite() && v >= 0.0 => v,
+        _ => return resp_err("timeout is not a float or out of range"),
+    };
+
+    let raw_keys = &args[1..args.len() - 1];
+    let parsed_keys: Vec<(&[u8], String, String)> = raw_keys
+        .iter()
+        .map(|raw| {
+            let (ns, key) = parse_ns_key(raw);
+            (raw.as_slice(), ns.into_owned(), key.into_owned())
+        })
+        .collect();
+    let strip_prefix = pinned_ns.map(|ns| format!("{ns}/").into_bytes());
+
+    if in_tx {
+        return try_pop_blocking_keys(&parsed_keys, store, front, strip_prefix.as_deref())
+            .unwrap_or_else(resp_null_array);
+    }
+
+    let deadline = if timeout_secs == 0.0 {
+        None
+    } else {
+        Some(tokio::time::Instant::now() + std::time::Duration::from_secs_f64(timeout_secs))
+    };
+
+    let waiters: Vec<std::sync::Arc<tokio::sync::Notify>> = parsed_keys
+        .iter()
+        .map(|(_, ns, key)| store.subscribe_key(ns, key))
+        .collect();
+
+    let result = loop {
+        let mut futs: Vec<_> = waiters
+            .iter()
+            .map(|n| {
+                let mut f = Box::pin(n.notified());
+                f.as_mut().enable();
+                f
+            })
+            .collect();
+
+        let popped = {
+            let _guard = store.enter_command().await;
+            try_pop_blocking_keys(&parsed_keys, store, front, strip_prefix.as_deref())
+        };
+        if let Some(resp) = popped {
+            break resp;
+        }
+
+        match deadline {
+            Some(dl) => {
+                if tokio::time::Instant::now() >= dl {
+                    break resp_null_array();
+                }
+                if tokio::time::timeout_at(dl, wait_any_notified(&mut futs))
+                    .await
+                    .is_err()
+                {
+                    break resp_null_array();
+                }
+            }
+            None => {
+                wait_any_notified(&mut futs).await;
+            }
+        }
+    };
+
+    for ((_, ns, key), notify) in parsed_keys.iter().zip(waiters) {
+        store.unsubscribe_key(ns, key, notify);
+    }
+    result
+}
+
+pub(super) async fn cmd_blpop(
+    args: &[Vec<u8>],
+    store: &Store,
+    pinned_ns: Option<&str>,
+    in_tx: bool,
+) -> std::borrow::Cow<'static, [u8]> {
+    cmd_blocking_pop(args, store, true, pinned_ns, in_tx).await
+}
+
+pub(super) async fn cmd_brpop(
+    args: &[Vec<u8>],
+    store: &Store,
+    pinned_ns: Option<&str>,
+    in_tx: bool,
+) -> std::borrow::Cow<'static, [u8]> {
+    cmd_blocking_pop(args, store, false, pinned_ns, in_tx).await
+}

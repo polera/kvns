@@ -1,11 +1,16 @@
+mod bitmap;
 mod expiry;
 mod generic;
+mod geo;
 mod glob;
 mod hash;
+mod hll;
 mod list;
+mod lua_script;
 mod pubsub;
 mod server;
 mod set;
+mod stream;
 mod string;
 #[cfg(test)]
 mod tests;
@@ -13,35 +18,48 @@ mod tx;
 mod zset;
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use tokio::sync::mpsc;
 
-pub(crate) use expiry::run_ear_sweep;
+use crate::auth::{AuthConfig, AuthOutcome};
+
+pub use expiry::run_ear_sweep;
 pub(crate) use glob::glob_match;
 pub(crate) use pubsub::encode_pubsub_message;
 
+use bitmap::{cmd_bitcount, cmd_bitop, cmd_getbit, cmd_setbit};
 use generic::{
     cmd_copy, cmd_del, cmd_exists, cmd_expire, cmd_expireat, cmd_expiretime, cmd_keys, cmd_object,
     cmd_persist, cmd_pexpire, cmd_pexpireat, cmd_pexpiretime, cmd_pttl, cmd_rename, cmd_renamenx,
     cmd_scan, cmd_touch, cmd_ttl, cmd_type, cmd_unlink,
 };
+use geo::{cmd_geoadd, cmd_geodist, cmd_geopos, cmd_geosearch};
 use hash::{
     cmd_hdel, cmd_hexists, cmd_hget, cmd_hgetall, cmd_hincrby, cmd_hincrbyfloat, cmd_hkeys,
     cmd_hlen, cmd_hmget, cmd_hrandfield, cmd_hset, cmd_hvals,
 };
+use hll::{cmd_pfadd, cmd_pfcount, cmd_pfmerge};
 use list::{
-    cmd_lindex, cmd_linsert, cmd_llen, cmd_lmove, cmd_lpop, cmd_lpos, cmd_lpush, cmd_lpushx,
-    cmd_lrange, cmd_lrem, cmd_lset, cmd_ltrim, cmd_rpop, cmd_rpush, cmd_rpushx,
+    cmd_blpop, cmd_brpop, cmd_lindex, cmd_linsert, cmd_llen, cmd_lmove, cmd_lpop, cmd_lpos,
+    cmd_lpush, cmd_lpushx, cmd_lrange, cmd_lrem, cmd_lset, cmd_ltrim, cmd_rpop, cmd_rpush,
+    cmd_rpushx,
 };
+use lua_script::{cmd_eval, cmd_evalsha, cmd_script};
 use pubsub::{cmd_psubscribe, cmd_publish, cmd_punsubscribe, cmd_subscribe, cmd_unsubscribe};
 use server::{
-    cmd_client, cmd_command, cmd_config, cmd_dbsize, cmd_debug, cmd_flushall, cmd_flushdb,
-    cmd_hello, cmd_info, cmd_latency, cmd_reset, cmd_select, cmd_slowlog, cmd_wait, cmd_xadd,
+    cmd_bgsave, cmd_client, cmd_command, cmd_config, cmd_dbsize, cmd_debug, cmd_flushall,
+    cmd_flushdb, cmd_hello, cmd_info, cmd_kvns_sync, cmd_lastsave, cmd_latency, cmd_replicaof,
+    cmd_reset, cmd_role, cmd_save, cmd_select, cmd_slowlog, cmd_wait,
 };
 use set::{
     cmd_sadd, cmd_scard, cmd_sdiff, cmd_sdiffstore, cmd_sinter, cmd_sinterstore, cmd_sismember,
     cmd_smembers, cmd_smismember, cmd_smove, cmd_spop, cmd_srandmember, cmd_srem, cmd_sunion,
     cmd_sunionstore,
+};
+use stream::{
+    cmd_xack, cmd_xadd, cmd_xdel, cmd_xgroup, cmd_xlen, cmd_xpending, cmd_xrange, cmd_xread,
+    cmd_xreadgroup, cmd_xrevrange, cmd_xtrim,
 };
 use string::{
     cmd_append, cmd_decr, cmd_decrby, cmd_get, cmd_getdel, cmd_getex, cmd_getrange, cmd_getset,
@@ -57,7 +75,10 @@ use zset::{
 };
 
 use crate::pubsub::{PUBSUB_CHANNEL_CAPACITY, PubSubHub, PubSubMessage};
-use crate::resp::{append_array_header, append_null, resp_err, resp_ok, resp_pong};
+use crate::resp::{
+    append_array_header, append_null, resp_err, resp_err_noauth, resp_err_noperm,
+    resp_err_wrongpass, resp_ok, resp_pong,
+};
 use crate::store::{Db, Store, WatchStamp};
 
 const MAX_STRING_SIZE: usize = 512 * 1024 * 1024;
@@ -83,31 +104,80 @@ impl MultiState {
     }
 }
 
-pub(crate) struct ConnState {
+pub struct ConnState {
     pub resp_version: u8,
     pub client_name: Option<Vec<u8>>,
     pub client_id: u64,
     pub enable_debug: bool,
-    pub multi_state: Option<MultiState>,
-    pub watched: HashMap<(String, String), WatchStamp>,
-    pub pubsub_tx: Option<mpsc::Sender<PubSubMessage>>,
-    pub pubsub_rx_slot: Option<mpsc::Receiver<PubSubMessage>>,
+    pub auth: Option<Arc<AuthConfig>>,
+    pub authenticated: bool,
+    pub pinned_namespace: Option<String>,
+    pub(crate) multi_state: Option<MultiState>,
+    pub(crate) watched: HashMap<(String, String), WatchStamp>,
+    pub(crate) pubsub_tx: Option<mpsc::Sender<PubSubMessage>>,
+    pub(crate) pubsub_rx_slot: Option<mpsc::Receiver<PubSubMessage>>,
     pub subscribed_channels: HashSet<String>,
     pub subscribed_patterns: HashSet<String>,
 }
 
 impl ConnState {
     #[cfg(test)]
-    pub(crate) fn new(id: u64) -> Self {
+    pub fn new(id: u64) -> Self {
         Self::with_debug(id, false)
     }
 
+    #[cfg(test)]
     pub(crate) fn with_debug(id: u64, enable_debug: bool) -> Self {
         Self {
             resp_version: 2,
             client_name: None,
             client_id: id,
             enable_debug,
+            auth: None,
+            authenticated: true,
+            pinned_namespace: None,
+            multi_state: None,
+            watched: HashMap::new(),
+            pubsub_tx: None,
+            pubsub_rx_slot: None,
+            subscribed_channels: HashSet::new(),
+            subscribed_patterns: HashSet::new(),
+        }
+    }
+
+    pub(crate) fn for_script(
+        id: u64,
+        enable_debug: bool,
+        auth: Option<Arc<AuthConfig>>,
+        pinned_namespace: Option<String>,
+    ) -> Self {
+        Self {
+            resp_version: 2,
+            client_name: None,
+            client_id: id,
+            enable_debug,
+            auth,
+            authenticated: true,
+            pinned_namespace,
+            multi_state: None,
+            watched: HashMap::new(),
+            pubsub_tx: None,
+            pubsub_rx_slot: None,
+            subscribed_channels: HashSet::new(),
+            subscribed_patterns: HashSet::new(),
+        }
+    }
+
+    pub fn with_config(id: u64, enable_debug: bool, auth: Arc<AuthConfig>) -> Self {
+        let authenticated = !auth.is_enabled();
+        Self {
+            resp_version: 2,
+            client_name: None,
+            client_id: id,
+            enable_debug,
+            auth: Some(auth),
+            authenticated,
+            pinned_namespace: None,
             multi_state: None,
             watched: HashMap::new(),
             pubsub_tx: None,
@@ -211,13 +281,28 @@ fn resp_array_of_nulls(count: usize) -> std::borrow::Cow<'static, [u8]> {
 
 async fn cleanup_expired_key(store: &Store, ns: &str, key: &str) {
     let mut db = store.write_shard(ns, key);
-    if db
+    let hot_expired = db
         .entries
         .get::<str>(ns.as_ref())
         .and_then(|m| m.get::<str>(key.as_ref()))
-        .is_some_and(|e| e.is_expired())
-    {
-        db.delete(ns, key);
+        .is_some_and(|e| e.is_expired());
+    let cold_expired = !hot_expired
+        && db
+            .cold_entries
+            .get::<str>(ns.as_ref())
+            .and_then(|m| m.get::<str>(key.as_ref()))
+            .is_some_and(|e| e.is_expired());
+    if hot_expired || cold_expired {
+        let (_, m) = db.delete_any_deferred(ns, key);
+        drop(db);
+        m.emit();
+        let metric_ns = store.metric_namespace(ns);
+        metrics::counter!(
+            "kvns_expirations_total",
+            "namespace" => metric_ns,
+            "mode" => "lazy"
+        )
+        .increment(1);
     }
 }
 
@@ -226,42 +311,425 @@ async fn cleanup_expired_keys(store: &Store, keys: &[(String, String)]) {
         return;
     }
     for (ns, key) in keys {
-        let mut db = store.write_shard(ns, key);
-        if db
-            .entries
-            .get::<str>(ns.as_ref())
-            .and_then(|m| m.get::<str>(key.as_ref()))
-            .is_some_and(|e| e.is_expired())
-        {
-            db.delete(ns, key);
+        cleanup_expired_key(store, ns, key).await;
+    }
+}
+
+fn cmd_auth(args: &[Vec<u8>], conn: &mut ConnState) -> std::borrow::Cow<'static, [u8]> {
+    let password = match args.len() {
+        2 => &args[1],
+        3 => &args[2],
+        _ => return crate::resp::wrong_args(&args[0]),
+    };
+    let Some(auth) = conn.auth.as_ref() else {
+        return resp_err("Client sent AUTH, but no password is set");
+    };
+    if !auth.is_enabled() {
+        return resp_err("Client sent AUTH, but no password is set");
+    }
+    match auth.authenticate(password) {
+        AuthOutcome::Admin => {
+            conn.authenticated = true;
+            conn.pinned_namespace = None;
+            metrics::counter!("kvns_auth_attempts_total", "result" => "admin").increment(1);
+            resp_ok()
         }
+        AuthOutcome::Namespace(ns) => {
+            conn.authenticated = true;
+            conn.pinned_namespace = Some(ns);
+            metrics::counter!("kvns_auth_attempts_total", "result" => "namespace").increment(1);
+            resp_ok()
+        }
+        AuthOutcome::Invalid => {
+            metrics::counter!("kvns_auth_attempts_total", "result" => "invalid").increment(1);
+            tracing::warn!(client_id = conn.client_id, "AUTH authentication failed");
+            resp_err_wrongpass()
+        }
+    }
+}
+
+fn prefix_key(ns: &str, raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(ns.len() + 1 + raw.len());
+    out.extend_from_slice(ns.as_bytes());
+    out.push(b'/');
+    out.extend_from_slice(raw);
+    out
+}
+
+fn rewrite_pinned_args(cmd: &[u8], args: &[Vec<u8>], pinned_ns: &str) -> Vec<Vec<u8>> {
+    let mut out = args.to_vec();
+    if out.len() < 2 {
+        return out;
+    }
+    match cmd {
+        b"SET" | b"GET" | b"SETNX" | b"GETSET" | b"GETDEL" | b"GETEX" | b"APPEND" | b"STRLEN"
+        | b"INCR" | b"INCRBY" | b"DECR" | b"DECRBY" | b"INCRBYFLOAT" | b"SETRANGE"
+        | b"GETRANGE" | b"SUBSTR" | b"LPUSH" | b"RPUSH" | b"LPUSHX" | b"RPUSHX" | b"LPOP"
+        | b"RPOP" | b"LLEN" | b"LRANGE" | b"LINDEX" | b"LSET" | b"LREM" | b"LTRIM" | b"LINSERT"
+        | b"LPOS" | b"HSET" | b"HMSET" | b"HGET" | b"HDEL" | b"HEXISTS" | b"HGETALL" | b"HKEYS"
+        | b"HVALS" | b"HLEN" | b"HMGET" | b"HINCRBY" | b"HINCRBYFLOAT" | b"HRANDFIELD"
+        | b"SADD" | b"SREM" | b"SMEMBERS" | b"SCARD" | b"SISMEMBER" | b"SMISMEMBER" | b"SPOP"
+        | b"SRANDMEMBER" | b"ZADD" | b"ZRANGE" | b"ZRANGEBYSCORE" | b"ZREVRANGEBYSCORE"
+        | b"ZREVRANGE" | b"ZRANK" | b"ZREVRANK" | b"ZSCORE" | b"ZMSCORE" | b"ZREM" | b"ZCARD"
+        | b"ZCOUNT" | b"ZINCRBY" | b"ZRANGEBYLEX" | b"ZLEXCOUNT" | b"ZREMRANGEBYRANK"
+        | b"ZREMRANGEBYSCORE" | b"ZREMRANGEBYLEX" | b"ZPOPMIN" | b"ZPOPMAX" | b"ZRANDMEMBER"
+        | b"TYPE" | b"TTL" | b"PTTL" | b"EXPIRE" | b"EXPIREAT" | b"PEXPIRE" | b"PEXPIREAT"
+        | b"PERSIST" | b"EXPIRETIME" | b"PEXPIRETIME" | b"SETBIT" | b"GETBIT" | b"BITCOUNT"
+        | b"PFADD" | b"GEOADD" | b"GEOPOS" | b"GEODIST" | b"GEOSEARCH" | b"XADD" | b"XLEN"
+        | b"XRANGE" | b"XREVRANGE" | b"XDEL" | b"XTRIM" | b"XACK" | b"XPENDING" => {
+            out[1] = prefix_key(pinned_ns, &out[1]);
+        }
+        b"XGROUP" if out.len() >= 3 => {
+            out[2] = prefix_key(pinned_ns, &out[2]);
+        }
+        b"BLPOP" | b"BRPOP" if out.len() >= 3 => {
+            let end = out.len() - 1;
+            for item in &mut out[1..end] {
+                *item = prefix_key(pinned_ns, item);
+            }
+        }
+        b"RENAME" | b"RENAMENX" | b"COPY" | b"LMOVE" | b"SMOVE" => {
+            out[1] = prefix_key(pinned_ns, &out[1]);
+            if out.len() >= 3 {
+                out[2] = prefix_key(pinned_ns, &out[2]);
+            }
+        }
+        b"DEL" | b"UNLINK" | b"EXISTS" | b"MGET" | b"SUNION" | b"SINTER" | b"SDIFF"
+        | b"SUNIONSTORE" | b"SINTERSTORE" | b"SDIFFSTORE" | b"TOUCH" | b"WATCH" | b"PFCOUNT"
+        | b"PFMERGE" => {
+            for item in &mut out[1..] {
+                *item = prefix_key(pinned_ns, item);
+            }
+        }
+        b"BITOP" if out.len() >= 4 => {
+            for item in &mut out[2..] {
+                *item = prefix_key(pinned_ns, item);
+            }
+        }
+        b"XREAD" | b"XREADGROUP" => {
+            if let Some(pos) = out.iter().position(|a| a.eq_ignore_ascii_case(b"STREAMS")) {
+                let rem = out.len().saturating_sub(pos + 1);
+                if rem >= 2 && rem.is_multiple_of(2) {
+                    let half = rem / 2;
+                    for item in &mut out[pos + 1..pos + 1 + half] {
+                        *item = prefix_key(pinned_ns, item);
+                    }
+                }
+            }
+        }
+        b"MSET" | b"MSETNX" => {
+            for item in out[1..].iter_mut().step_by(2) {
+                *item = prefix_key(pinned_ns, item);
+            }
+        }
+        b"OBJECT" if out.len() >= 3 => {
+            out[2] = prefix_key(pinned_ns, &out[2]);
+        }
+        _ => {}
+    }
+    out
+}
+
+async fn promote_command_keys(cmd: &[u8], args: &[Vec<u8>], store: &Store) {
+    if !store.has_cold_keys() || args.len() < 2 {
+        return;
+    }
+    match cmd {
+        b"SET" if args.len() > 3 => {
+            let (ns, key) = parse_ns_key(&args[1]);
+            store.promote_if_cold(&ns, &key).await;
+        }
+        b"GET" | b"SETNX" | b"GETSET" | b"GETDEL" | b"GETEX" | b"APPEND" | b"STRLEN" | b"INCR"
+        | b"INCRBY" | b"DECR" | b"DECRBY" | b"INCRBYFLOAT" | b"SETRANGE" | b"GETRANGE"
+        | b"SUBSTR" | b"LPUSH" | b"RPUSH" | b"LPUSHX" | b"RPUSHX" | b"LPOP" | b"RPOP" | b"LLEN"
+        | b"LRANGE" | b"LINDEX" | b"LSET" | b"LREM" | b"LTRIM" | b"LINSERT" | b"LPOS" | b"HSET"
+        | b"HMSET" | b"HGET" | b"HDEL" | b"HEXISTS" | b"HGETALL" | b"HKEYS" | b"HVALS"
+        | b"HLEN" | b"HMGET" | b"HINCRBY" | b"HINCRBYFLOAT" | b"HRANDFIELD" | b"SADD" | b"SREM"
+        | b"SMEMBERS" | b"SCARD" | b"SISMEMBER" | b"SMISMEMBER" | b"SPOP" | b"SRANDMEMBER"
+        | b"ZADD" | b"ZRANGE" | b"ZRANGEBYSCORE" | b"ZREVRANGEBYSCORE" | b"ZREVRANGE"
+        | b"ZRANK" | b"ZREVRANK" | b"ZSCORE" | b"ZMSCORE" | b"ZREM" | b"ZCARD" | b"ZCOUNT"
+        | b"ZINCRBY" | b"ZRANGEBYLEX" | b"ZLEXCOUNT" | b"ZREMRANGEBYRANK" | b"ZREMRANGEBYSCORE"
+        | b"ZREMRANGEBYLEX" | b"ZPOPMIN" | b"ZPOPMAX" | b"ZRANDMEMBER" | b"EXPIRE"
+        | b"EXPIREAT" | b"PEXPIRE" | b"PEXPIREAT" | b"PERSIST" | b"SETBIT" | b"GETBIT"
+        | b"BITCOUNT" | b"PFADD" | b"GEOADD" | b"GEOPOS" | b"GEODIST" | b"GEOSEARCH" | b"XADD"
+        | b"XLEN" | b"XRANGE" | b"XREVRANGE" | b"XDEL" | b"XTRIM" | b"XACK" | b"XPENDING" => {
+            let (ns, key) = parse_ns_key(&args[1]);
+            store.promote_if_cold(&ns, &key).await;
+        }
+        b"XGROUP" if args.len() >= 3 => {
+            let (ns, key) = parse_ns_key(&args[2]);
+            store.promote_if_cold(&ns, &key).await;
+        }
+        b"BLPOP" | b"BRPOP" if args.len() >= 3 => {
+            for raw in &args[1..args.len() - 1] {
+                let (ns, key) = parse_ns_key(raw);
+                store.promote_if_cold(&ns, &key).await;
+            }
+        }
+        b"RENAME" | b"RENAMENX" | b"COPY" | b"LMOVE" | b"SMOVE" => {
+            for raw in args.iter().skip(1).take(2) {
+                let (ns, key) = parse_ns_key(raw);
+                store.promote_if_cold(&ns, &key).await;
+            }
+        }
+        b"MGET" | b"SUNION" | b"SINTER" | b"SDIFF" | b"SUNIONSTORE" | b"SINTERSTORE"
+        | b"SDIFFSTORE" | b"TOUCH" | b"PFCOUNT" | b"PFMERGE" => {
+            for raw in &args[1..] {
+                let (ns, key) = parse_ns_key(raw);
+                store.promote_if_cold(&ns, &key).await;
+            }
+        }
+        b"BITOP" if args.len() >= 4 => {
+            for raw in &args[2..] {
+                let (ns, key) = parse_ns_key(raw);
+                store.promote_if_cold(&ns, &key).await;
+            }
+        }
+        b"XREAD" | b"XREADGROUP" => {
+            if let Some(pos) = args.iter().position(|a| a.eq_ignore_ascii_case(b"STREAMS")) {
+                let rem = args.len().saturating_sub(pos + 1);
+                if rem >= 2 && rem.is_multiple_of(2) {
+                    let half = rem / 2;
+                    for raw in &args[pos + 1..pos + 1 + half] {
+                        let (ns, key) = parse_ns_key(raw);
+                        store.promote_if_cold(&ns, &key).await;
+                    }
+                }
+            }
+        }
+        b"MSETNX" => {
+            for raw in args[1..].iter().step_by(2) {
+                let (ns, key) = parse_ns_key(raw);
+                store.promote_if_cold(&ns, &key).await;
+            }
+        }
+        b"OBJECT" if args.len() >= 3 => {
+            let (ns, key) = parse_ns_key(&args[2]);
+            store.promote_if_cold(&ns, &key).await;
+        }
+        _ => {}
     }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
 
-pub(crate) async fn dispatch(
+fn canonical_command_name(cmd: &[u8]) -> &'static str {
+    match cmd {
+        b"AUTH" => "auth",
+        b"PING" => "ping",
+        b"QUIT" => "quit",
+        b"HELLO" => "hello",
+        b"RESET" => "reset",
+        b"SELECT" => "select",
+        b"MULTI" => "multi",
+        b"EXEC" => "exec",
+        b"DISCARD" => "discard",
+        b"WATCH" => "watch",
+        b"UNWATCH" => "unwatch",
+        b"SUBSCRIBE" => "subscribe",
+        b"UNSUBSCRIBE" => "unsubscribe",
+        b"PSUBSCRIBE" => "psubscribe",
+        b"PUNSUBSCRIBE" => "punsubscribe",
+        b"PUBLISH" => "publish",
+        b"SET" => "set",
+        b"GET" => "get",
+        b"MGET" => "mget",
+        b"MSET" => "mset",
+        b"MSETNX" => "msetnx",
+        b"SETNX" => "setnx",
+        b"GETSET" => "getset",
+        b"GETDEL" => "getdel",
+        b"GETEX" => "getex",
+        b"APPEND" => "append",
+        b"STRLEN" => "strlen",
+        b"INCR" => "incr",
+        b"INCRBY" => "incrby",
+        b"DECR" => "decr",
+        b"DECRBY" => "decrby",
+        b"INCRBYFLOAT" => "incrbyfloat",
+        b"SETRANGE" => "setrange",
+        b"GETRANGE" | b"SUBSTR" => "getrange",
+        b"LPUSH" => "lpush",
+        b"RPUSH" => "rpush",
+        b"LPUSHX" => "lpushx",
+        b"RPUSHX" => "rpushx",
+        b"LPOP" => "lpop",
+        b"RPOP" => "rpop",
+        b"LLEN" => "llen",
+        b"LRANGE" => "lrange",
+        b"LINDEX" => "lindex",
+        b"LSET" => "lset",
+        b"LREM" => "lrem",
+        b"LTRIM" => "ltrim",
+        b"LINSERT" => "linsert",
+        b"LPOS" => "lpos",
+        b"LMOVE" => "lmove",
+        b"HSET" => "hset",
+        b"HMSET" => "hmset",
+        b"HGET" => "hget",
+        b"HDEL" => "hdel",
+        b"HEXISTS" => "hexists",
+        b"HGETALL" => "hgetall",
+        b"HKEYS" => "hkeys",
+        b"HVALS" => "hvals",
+        b"HLEN" => "hlen",
+        b"HMGET" => "hmget",
+        b"HINCRBY" => "hincrby",
+        b"HINCRBYFLOAT" => "hincrbyfloat",
+        b"HRANDFIELD" => "hrandfield",
+        b"SADD" => "sadd",
+        b"SREM" => "srem",
+        b"SMEMBERS" => "smembers",
+        b"SCARD" => "scard",
+        b"SISMEMBER" => "sismember",
+        b"SMISMEMBER" => "smismember",
+        b"SUNION" => "sunion",
+        b"SINTER" => "sinter",
+        b"SDIFF" => "sdiff",
+        b"SUNIONSTORE" => "sunionstore",
+        b"SINTERSTORE" => "sinterstore",
+        b"SDIFFSTORE" => "sdiffstore",
+        b"SMOVE" => "smove",
+        b"SPOP" => "spop",
+        b"SRANDMEMBER" => "srandmember",
+        b"ZADD" => "zadd",
+        b"ZRANGE" => "zrange",
+        b"ZRANGEBYSCORE" => "zrangebyscore",
+        b"ZREVRANGEBYSCORE" => "zrevrangebyscore",
+        b"ZREVRANGE" => "zrevrange",
+        b"ZRANK" => "zrank",
+        b"ZREVRANK" => "zrevrank",
+        b"ZSCORE" => "zscore",
+        b"ZMSCORE" => "zmscore",
+        b"ZREM" => "zrem",
+        b"ZCARD" => "zcard",
+        b"ZCOUNT" => "zcount",
+        b"ZINCRBY" => "zincrby",
+        b"ZRANGEBYLEX" => "zrangebylex",
+        b"ZLEXCOUNT" => "zlexcount",
+        b"ZREMRANGEBYRANK" => "zremrangebyrank",
+        b"ZREMRANGEBYSCORE" => "zremrangebyscore",
+        b"ZREMRANGEBYLEX" => "zremrangebylex",
+        b"ZPOPMIN" => "zpopmin",
+        b"ZPOPMAX" => "zpopmax",
+        b"ZRANDMEMBER" => "zrandmember",
+        b"DEL" => "del",
+        b"UNLINK" => "unlink",
+        b"EXISTS" => "exists",
+        b"TYPE" => "type",
+        b"TTL" => "ttl",
+        b"PTTL" => "pttl",
+        b"EXPIRE" => "expire",
+        b"EXPIREAT" => "expireat",
+        b"PEXPIRE" => "pexpire",
+        b"PEXPIREAT" => "pexpireat",
+        b"PERSIST" => "persist",
+        b"EXPIRETIME" => "expiretime",
+        b"PEXPIRETIME" => "pexpiretime",
+        b"RENAME" => "rename",
+        b"RENAMENX" => "renamenx",
+        b"SCAN" => "scan",
+        b"KEYS" => "keys",
+        b"TOUCH" => "touch",
+        b"COPY" => "copy",
+        b"OBJECT" => "object",
+        b"DBSIZE" => "dbsize",
+        b"FLUSHDB" => "flushdb",
+        b"FLUSHALL" => "flushall",
+        b"INFO" => "info",
+        b"CONFIG" => "config",
+        b"COMMAND" => "command",
+        b"CLIENT" => "client",
+        b"LATENCY" => "latency",
+        b"SLOWLOG" => "slowlog",
+        b"DEBUG" => "debug",
+        b"WAIT" => "wait",
+        b"SETBIT" => "setbit",
+        b"GETBIT" => "getbit",
+        b"BITCOUNT" => "bitcount",
+        b"BITOP" => "bitop",
+        b"PFADD" => "pfadd",
+        b"PFCOUNT" => "pfcount",
+        b"PFMERGE" => "pfmerge",
+        b"GEOADD" => "geoadd",
+        b"GEOPOS" => "geopos",
+        b"GEODIST" => "geodist",
+        b"GEOSEARCH" => "geosearch",
+        b"XADD" => "xadd",
+        b"XLEN" => "xlen",
+        b"XRANGE" => "xrange",
+        b"XREVRANGE" => "xrevrange",
+        b"XDEL" => "xdel",
+        b"XTRIM" => "xtrim",
+        b"XREAD" => "xread",
+        b"XGROUP" => "xgroup",
+        b"XREADGROUP" => "xreadgroup",
+        b"XACK" => "xack",
+        b"XPENDING" => "xpending",
+        b"BLPOP" => "blpop",
+        b"BRPOP" => "brpop",
+        b"EVAL" => "eval",
+        b"EVALSHA" => "evalsha",
+        b"SCRIPT" => "script",
+        b"ROLE" => "role",
+        b"REPLICAOF" | b"SLAVEOF" => "replicaof",
+        b"KVNS.SYNC" => "kvns_sync",
+        b"SAVE" => "save",
+        b"BGSAVE" => "bgsave",
+        b"LASTSAVE" => "lastsave",
+        _ => "unknown",
+    }
+}
+
+pub async fn dispatch(
     args: &[Vec<u8>],
     store: &Store,
     conn: &mut ConnState,
     hub: &PubSubHub,
 ) -> (std::borrow::Cow<'static, [u8]>, bool) {
     if args.is_empty() {
+        metrics::counter!("kvns_commands_total", "command" => "empty", "status" => "error")
+            .increment(1);
         return (resp_err("empty command"), false);
     }
+    let start = std::time::Instant::now();
     let mut cmd_upper = [0u8; 20];
     let cmd_len = args[0].len().min(cmd_upper.len());
     for (dst, &src) in cmd_upper[..cmd_len].iter_mut().zip(&args[0][..cmd_len]) {
         *dst = src.to_ascii_uppercase();
     }
     let cmd = &cmd_upper[..cmd_len];
+    let metric_cmd = canonical_command_name(cmd);
 
-    if !conn.in_pubsub() && cmd == b"EXEC" {
-        return cmd_exec(store, conn, hub).await;
-    }
+    let (resp, quit) = if !conn.in_pubsub() && cmd == b"EXEC" {
+        cmd_exec(store, conn, hub).await
+    } else if !conn.in_pubsub()
+        && conn.multi_state.is_none()
+        && matches!(
+            cmd,
+            b"BLPOP" | b"BRPOP" | b"XREAD" | b"XREADGROUP" | b"EVAL" | b"EVALSHA" | b"KVNS.SYNC"
+        )
+    {
+        dispatch_inner(args, store, conn, hub, false).await
+    } else {
+        let _cmd_guard = store.enter_command().await;
+        dispatch_inner(args, store, conn, hub, false).await
+    };
 
-    let _cmd_guard = store.enter_command().await;
-    dispatch_inner(args, store, conn, hub).await
+    let status = if resp.starts_with(b"-") {
+        if resp.starts_with(b"-ERR OOM ") {
+            metrics::counter!("kvns_oom_rejections_total").increment(1);
+        }
+        "error"
+    } else {
+        "ok"
+    };
+    metrics::counter!("kvns_commands_total", "command" => metric_cmd, "status" => status)
+        .increment(1);
+    metrics::histogram!("kvns_command_duration_seconds", "command" => metric_cmd)
+        .record(start.elapsed().as_secs_f64());
+
+    (resp, quit)
 }
 
 async fn dispatch_inner(
@@ -269,6 +737,7 @@ async fn dispatch_inner(
     store: &Store,
     conn: &mut ConnState,
     hub: &PubSubHub,
+    in_tx: bool,
 ) -> (std::borrow::Cow<'static, [u8]>, bool) {
     if args.is_empty() {
         return (resp_err("empty command"), false);
@@ -279,6 +748,11 @@ async fn dispatch_inner(
         *dst = src.to_ascii_uppercase();
     }
     let cmd = &cmd_upper[..cmd_len];
+
+    if !conn.authenticated && !matches!(cmd, b"AUTH" | b"HELLO" | b"QUIT" | b"RESET") {
+        metrics::counter!("kvns_auth_rejections_total", "reason" => "noauth").increment(1);
+        return (resp_err_noauth(), false);
+    }
 
     if conn.in_pubsub() {
         let allowed = matches!(
@@ -321,7 +795,27 @@ async fn dispatch_inner(
         return (std::borrow::Cow::Borrowed(b"+QUEUED\r\n"), false);
     }
 
+    let pinned_args = if let Some(pinned) = conn.pinned_namespace.as_deref() {
+        if matches!(cmd, b"FLUSHDB" | b"FLUSHALL" | b"CONFIG" | b"DEBUG") {
+            metrics::counter!("kvns_auth_rejections_total", "reason" => "noperm").increment(1);
+            tracing::warn!(
+                client_id = conn.client_id,
+                namespace = pinned,
+                command = canonical_command_name(cmd),
+                "permission denied for namespace-pinned client"
+            );
+            return (resp_err_noperm(), false);
+        }
+        Some(rewrite_pinned_args(cmd, args, pinned))
+    } else {
+        None
+    };
+    let args = pinned_args.as_deref().unwrap_or(args);
+
+    promote_command_keys(cmd, args, store).await;
+
     let resp = match cmd {
+        b"AUTH" => cmd_auth(args, conn),
         b"PING" => resp_pong(),
         b"QUIT" => return (resp_ok(), true),
         b"HELLO" => cmd_hello(args, store, conn).await,
@@ -465,14 +959,14 @@ async fn dispatch_inner(
         b"PEXPIRETIME" => cmd_pexpiretime(args, store).await,
         b"RENAME" => cmd_rename(args, store).await,
         b"RENAMENX" => cmd_renamenx(args, store).await,
-        b"SCAN" => cmd_scan(args, store).await,
-        b"KEYS" => cmd_keys(args, store).await,
+        b"SCAN" => cmd_scan(args, store, conn.pinned_namespace.as_deref()).await,
+        b"KEYS" => cmd_keys(args, store, conn.pinned_namespace.as_deref()).await,
         b"TOUCH" => cmd_touch(args, store).await,
         b"COPY" => cmd_copy(args, store).await,
         b"OBJECT" => cmd_object(args, store).await,
 
         // Server
-        b"DBSIZE" => cmd_dbsize(args, store).await,
+        b"DBSIZE" => cmd_dbsize(args, store, conn.pinned_namespace.as_deref()).await,
         b"FLUSHDB" => cmd_flushdb(args, store).await,
         b"FLUSHALL" => cmd_flushall(args, store).await,
         b"INFO" => cmd_info(args, store, conn).await,
@@ -483,7 +977,43 @@ async fn dispatch_inner(
         b"SLOWLOG" => cmd_slowlog(args, store).await,
         b"DEBUG" => cmd_debug(args, store, conn).await,
         b"WAIT" => cmd_wait(args, store).await,
+        b"ROLE" => cmd_role(args, store).await,
+        b"REPLICAOF" | b"SLAVEOF" => cmd_replicaof(args, store, conn).await,
+        b"KVNS.SYNC" => cmd_kvns_sync(args, store, conn).await,
+        b"SAVE" => cmd_save(args, store, conn).await,
+        b"BGSAVE" => cmd_bgsave(args, store, conn).await,
+        b"LASTSAVE" => cmd_lastsave(args, store).await,
+
+        b"SETBIT" => cmd_setbit(args, store).await,
+        b"GETBIT" => cmd_getbit(args, store).await,
+        b"BITCOUNT" => cmd_bitcount(args, store).await,
+        b"BITOP" => cmd_bitop(args, store).await,
+
+        b"PFADD" => cmd_pfadd(args, store).await,
+        b"PFCOUNT" => cmd_pfcount(args, store).await,
+        b"PFMERGE" => cmd_pfmerge(args, store).await,
+
+        b"GEOADD" => cmd_geoadd(args, store).await,
+        b"GEOPOS" => cmd_geopos(args, store).await,
+        b"GEODIST" => cmd_geodist(args, store).await,
+        b"GEOSEARCH" => cmd_geosearch(args, store).await,
+
         b"XADD" => cmd_xadd(args, store).await,
+        b"XLEN" => cmd_xlen(args, store).await,
+        b"XRANGE" => cmd_xrange(args, store).await,
+        b"XREVRANGE" => cmd_xrevrange(args, store).await,
+        b"XDEL" => cmd_xdel(args, store).await,
+        b"XTRIM" => cmd_xtrim(args, store).await,
+        b"XREAD" => cmd_xread(args, store, conn.pinned_namespace.as_deref(), in_tx).await,
+        b"XGROUP" => cmd_xgroup(args, store).await,
+        b"XREADGROUP" => cmd_xreadgroup(args, store, conn.pinned_namespace.as_deref(), in_tx).await,
+        b"XACK" => cmd_xack(args, store).await,
+        b"XPENDING" => cmd_xpending(args, store).await,
+        b"BLPOP" => cmd_blpop(args, store, conn.pinned_namespace.as_deref(), in_tx).await,
+        b"BRPOP" => cmd_brpop(args, store, conn.pinned_namespace.as_deref(), in_tx).await,
+        b"EVAL" => Box::pin(cmd_eval(args, store, conn, hub, in_tx)).await,
+        b"EVALSHA" => Box::pin(cmd_evalsha(args, store, conn, hub, in_tx)).await,
+        b"SCRIPT" => cmd_script(args, store).await,
 
         _ => {
             let truncated = &args[0][..args[0].len().min(64)];

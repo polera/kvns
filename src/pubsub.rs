@@ -18,19 +18,24 @@ pub(crate) enum PubSubMessage {
     },
 }
 
-pub(crate) type PubSubHub = Arc<RwLock<PubSubHubInner>>;
+pub type PubSubHub = Arc<RwLock<PubSubHubInner>>;
 
-pub(crate) fn new_hub() -> PubSubHub {
+pub fn new_hub() -> PubSubHub {
     Arc::new(RwLock::new(PubSubHubInner::default()))
 }
 
 #[derive(Default)]
-pub(crate) struct PubSubHubInner {
+pub struct PubSubHubInner {
     channels: HashMap<String, HashMap<u64, mpsc::Sender<PubSubMessage>>>,
     patterns: HashMap<String, HashMap<u64, mpsc::Sender<PubSubMessage>>>,
 }
 
 impl PubSubHubInner {
+    fn update_gauges(&self) {
+        metrics::gauge!("kvns_pubsub_channels").set(self.channels.len() as f64);
+        metrics::gauge!("kvns_pubsub_patterns").set(self.patterns.len() as f64);
+    }
+
     pub(crate) fn subscribe(
         &mut self,
         channel: &str,
@@ -42,6 +47,7 @@ impl PubSubHubInner {
             .or_default()
             .entry(client_id)
             .or_insert(tx);
+        self.update_gauges();
     }
 
     pub(crate) fn unsubscribe(&mut self, channel: &str, client_id: u64) {
@@ -51,6 +57,7 @@ impl PubSubHubInner {
                 self.channels.remove(channel);
             }
         }
+        self.update_gauges();
     }
 
     pub(crate) fn punsubscribe(&mut self, pattern: &str, client_id: u64) {
@@ -60,6 +67,7 @@ impl PubSubHubInner {
                 self.patterns.remove(pattern);
             }
         }
+        self.update_gauges();
     }
 
     pub(crate) fn psubscribe(
@@ -73,6 +81,7 @@ impl PubSubHubInner {
             .or_default()
             .entry(client_id)
             .or_insert(tx);
+        self.update_gauges();
     }
 
     pub(crate) fn remove_client(&mut self, client_id: u64) {
@@ -84,10 +93,12 @@ impl PubSubHubInner {
             subs.remove(&client_id);
             !subs.is_empty()
         });
+        self.update_gauges();
     }
 
     pub(crate) fn publish(&self, channel: &str, data: &[u8]) -> usize {
         let mut count = 0usize;
+        let mut dropped = 0usize;
         let mut shared_data: Option<Arc<[u8]>> = None;
         let mut channel_owned: Option<String> = None;
 
@@ -105,6 +116,8 @@ impl PubSubHubInner {
                     .is_ok()
                 {
                     count += 1;
+                } else {
+                    dropped += 1;
                 }
             }
         }
@@ -126,9 +139,20 @@ impl PubSubHubInner {
                         .is_ok()
                     {
                         count += 1;
+                    } else {
+                        dropped += 1;
                     }
                 }
             }
+        }
+
+        if count > 0 {
+            metrics::counter!("kvns_pubsub_messages_total", "status" => "delivered")
+                .increment(count as u64);
+        }
+        if dropped > 0 {
+            metrics::counter!("kvns_pubsub_messages_total", "status" => "dropped")
+                .increment(dropped as u64);
         }
 
         count

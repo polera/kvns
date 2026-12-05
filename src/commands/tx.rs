@@ -38,7 +38,7 @@ pub(super) fn validate_queue_command(
         | b"HINCRBY" | b"HINCRBYFLOAT" | b"SMOVE" | b"ZCOUNT" | b"ZINCRBY" | b"ZLEXCOUNT"
         | b"ZREMRANGEBYRANK" | b"ZREMRANGEBYSCORE" | b"ZREMRANGEBYLEX" => args.len() == 4,
         b"LINSERT" | b"LMOVE" => args.len() == 5,
-        b"SET" => args.len() == 3 || args.len() == 5,
+        b"SET" => args.len() >= 3,
         b"LPOP" | b"RPOP" | b"SPOP" | b"SRANDMEMBER" | b"ZPOPMIN" | b"ZPOPMAX" => {
             args.len() == 2 || args.len() == 3
         }
@@ -47,15 +47,16 @@ pub(super) fn validate_queue_command(
         b"EXPIRE" | b"EXPIREAT" | b"PEXPIRE" | b"PEXPIREAT" => args.len() == 3 || args.len() == 4,
         b"MGET" | b"GETEX" | b"SUNION" | b"SINTER" | b"SDIFF" | b"DEL" | b"UNLINK" | b"EXISTS"
         | b"SCAN" | b"TOUCH" | b"OBJECT" | b"CONFIG" | b"CLIENT" | b"LATENCY" | b"SLOWLOG"
-        | b"DEBUG" | b"SUBSCRIBE" | b"PSUBSCRIBE" => args.len() >= 2,
+        | b"DEBUG" | b"SUBSCRIBE" | b"PSUBSCRIBE" | b"SCRIPT" => args.len() >= 2,
         b"UNSUBSCRIBE" | b"PUNSUBSCRIBE" => true,
         b"MSET" | b"MSETNX" => args.len() >= 3 && (args.len() - 1).is_multiple_of(2),
-        b"LPUSH" | b"RPUSH" | b"LPUSHX" | b"RPUSHX" | b"LPOS" | b"HMGET" | b"SADD" | b"SREM"
-        | b"SMISMEMBER" | b"SUNIONSTORE" | b"SINTERSTORE" | b"SDIFFSTORE" | b"ZMSCORE"
-        | b"ZREM" | b"COPY" => args.len() >= 3,
+        b"LPUSH" | b"RPUSH" | b"LPUSHX" | b"RPUSHX" | b"LPOS" | b"BLPOP" | b"BRPOP" | b"HMGET"
+        | b"SADD" | b"SREM" | b"SMISMEMBER" | b"SUNIONSTORE" | b"SINTERSTORE" | b"SDIFFSTORE"
+        | b"ZMSCORE" | b"ZREM" | b"COPY" | b"XPENDING" | b"EVAL" | b"EVALSHA" => args.len() >= 3,
         b"HSET" | b"HMSET" => args.len() >= 4 && (args.len() - 2).is_multiple_of(2),
         b"ZADD" | b"ZRANGE" | b"ZRANGEBYSCORE" | b"ZREVRANGEBYSCORE" | b"ZREVRANGE"
-        | b"ZRANGEBYLEX" => args.len() >= 4,
+        | b"ZRANGEBYLEX" | b"XGROUP" | b"XACK" | b"XREAD" => args.len() >= 4,
+        b"XREADGROUP" => args.len() >= 7,
         _ => {
             let truncated = &args[0][..args[0].len().min(64)];
             return Some(resp_err(&format!(
@@ -105,7 +106,7 @@ pub(super) async fn cmd_exec(
     let mut should_quit = false;
     append_array_header(&mut buf, count);
     for cmd_args in ms.queued {
-        let (resp, quit) = Box::pin(dispatch_inner(&cmd_args, store, conn, hub)).await;
+        let (resp, quit) = Box::pin(dispatch_inner(&cmd_args, store, conn, hub, true)).await;
         buf.extend_from_slice(&resp);
         if quit {
             should_quit = true;

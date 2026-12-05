@@ -546,7 +546,7 @@ async fn dbsize_counts_all_keys() {
     cmd_set(&args(&["SET", "a", "1"]), &store).await;
     cmd_set(&args(&["SET", "b", "2"]), &store).await;
     cmd_set(&args(&["SET", "ns/c", "3"]), &store).await;
-    let resp = cmd_dbsize(&args(&["DBSIZE"]), &store).await;
+    let resp = cmd_dbsize(&args(&["DBSIZE"]), &store, None).await;
     assert_eq!(parse_int_resp(&resp), 3);
 }
 
@@ -784,7 +784,7 @@ async fn keys_wildcard_returns_all_keys() {
     let store = make_store();
     cmd_set(&args(&["SET", "foo", "1"]), &store).await;
     cmd_set(&args(&["SET", "bar", "2"]), &store).await;
-    let resp = cmd_keys(&args(&["KEYS", "*"]), &store).await;
+    let resp = cmd_keys(&args(&["KEYS", "*"]), &store, None).await;
     let keys = parse_keys_resp(&resp);
     assert_eq!(keys, vec!["bar", "foo"]);
 }
@@ -792,7 +792,10 @@ async fn keys_wildcard_returns_all_keys() {
 #[tokio::test]
 async fn keys_empty_store_returns_empty_array() {
     let store = make_store();
-    assert_eq!(&*(cmd_keys(&args(&["KEYS", "*"]), &store).await), b"*0\r\n");
+    assert_eq!(
+        &*(cmd_keys(&args(&["KEYS", "*"]), &store, None).await),
+        b"*0\r\n"
+    );
 }
 
 #[tokio::test]
@@ -801,7 +804,7 @@ async fn keys_prefix_pattern() {
     cmd_set(&args(&["SET", "foo", "1"]), &store).await;
     cmd_set(&args(&["SET", "foobar", "2"]), &store).await;
     cmd_set(&args(&["SET", "baz", "3"]), &store).await;
-    let keys = parse_keys_resp(&cmd_keys(&args(&["KEYS", "foo*"]), &store).await);
+    let keys = parse_keys_resp(&cmd_keys(&args(&["KEYS", "foo*"]), &store, None).await);
     assert_eq!(keys, vec!["foo", "foobar"]);
 }
 
@@ -812,7 +815,7 @@ async fn keys_question_mark_pattern() {
     cmd_set(&args(&["SET", "hallo", "2"]), &store).await;
     cmd_set(&args(&["SET", "hillo", "3"]), &store).await;
     cmd_set(&args(&["SET", "world", "4"]), &store).await;
-    let keys = parse_keys_resp(&cmd_keys(&args(&["KEYS", "h?llo"]), &store).await);
+    let keys = parse_keys_resp(&cmd_keys(&args(&["KEYS", "h?llo"]), &store, None).await);
     assert_eq!(keys, vec!["hallo", "hello", "hillo"]);
 }
 
@@ -822,7 +825,7 @@ async fn keys_bracket_pattern() {
     cmd_set(&args(&["SET", "hello", "1"]), &store).await;
     cmd_set(&args(&["SET", "hallo", "2"]), &store).await;
     cmd_set(&args(&["SET", "hillo", "3"]), &store).await;
-    let keys = parse_keys_resp(&cmd_keys(&args(&["KEYS", "h[ae]llo"]), &store).await);
+    let keys = parse_keys_resp(&cmd_keys(&args(&["KEYS", "h[ae]llo"]), &store, None).await);
     assert_eq!(keys, vec!["hallo", "hello"]);
 }
 
@@ -831,7 +834,7 @@ async fn keys_no_match_returns_empty_array() {
     let store = make_store();
     cmd_set(&args(&["SET", "foo", "1"]), &store).await;
     assert_eq!(
-        &*(cmd_keys(&args(&["KEYS", "z*"]), &store).await),
+        &*(cmd_keys(&args(&["KEYS", "z*"]), &store, None).await),
         b"*0\r\n"
     );
 }
@@ -873,7 +876,7 @@ async fn keys_skips_expired_entries() {
     cmd_set(&args(&["SET", "live", "1"]), &store).await;
     cmd_set(&args(&["SET", "dying", "2", "PX", "1"]), &store).await;
     tokio::time::sleep(Duration::from_millis(10)).await;
-    let keys = parse_keys_resp(&cmd_keys(&args(&["KEYS", "*"]), &store).await);
+    let keys = parse_keys_resp(&cmd_keys(&args(&["KEYS", "*"]), &store, None).await);
     assert_eq!(keys, vec!["live"]);
 }
 
@@ -884,12 +887,12 @@ async fn keys_namespaced_wildcard() {
     cmd_set(&args(&["SET", "ns1/b", "2"]), &store).await;
     cmd_set(&args(&["SET", "ns2/c", "3"]), &store).await;
     cmd_set(&args(&["SET", "plain", "4"]), &store).await;
-    let all = parse_keys_resp(&cmd_keys(&args(&["KEYS", "*"]), &store).await);
+    let all = parse_keys_resp(&cmd_keys(&args(&["KEYS", "*"]), &store, None).await);
     assert!(all.contains(&"ns1/a".to_string()));
     assert!(all.contains(&"ns1/b".to_string()));
     assert!(all.contains(&"ns2/c".to_string()));
     assert!(all.contains(&"plain".to_string()));
-    let ns1 = parse_keys_resp(&cmd_keys(&args(&["KEYS", "ns1/*"]), &store).await);
+    let ns1 = parse_keys_resp(&cmd_keys(&args(&["KEYS", "ns1/*"]), &store, None).await);
     assert_eq!(ns1, vec!["ns1/a", "ns1/b"]);
 }
 
@@ -897,7 +900,7 @@ async fn keys_namespaced_wildcard() {
 async fn keys_wrong_args_returns_error() {
     let store = make_store();
     assert!(
-        cmd_keys(&args(&["KEYS"]), &store)
+        cmd_keys(&args(&["KEYS"]), &store, None)
             .await
             .starts_with(b"-ERR")
     );
@@ -3687,6 +3690,558 @@ async fn lmove_and_smove_preserve_source_on_wrongtype_destination() {
     assert_eq!(parse_int_resp(&has_a), 1);
 }
 
+fn temp_cold_dir() -> std::path::PathBuf {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("kvns_cmd_cold_test_{}_{}", std::process::id(), n));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+#[tokio::test]
+async fn tiered_lfu_stores_dataset_larger_than_ram_and_promotes_transparently() {
+    let dir = temp_cold_dir();
+    let cold = Arc::new(crate::cold::ColdStore::open(&dir, config::WalSyncMode::Buffer).unwrap());
+    let store = Arc::new(
+        StoreShards::new(1024, 4)
+            .with_eviction(1.0, config::EvictionPolicy::TierLfu, HashMap::new())
+            .with_cold_store(cold),
+    );
+    let mut conn = make_conn();
+    let hub = make_hub();
+
+    for i in 0..30 {
+        let key = format!("k{i:02}");
+        let val = format!("{i:02}-{}", "x".repeat(97));
+        let (r, _) = dispatch(&args(&["SET", &key, &val]), &store, &mut conn, &hub).await;
+        assert_eq!(&*r, b"+OK\r\n");
+    }
+
+    assert!(store.used_bytes() <= 1024);
+    let cold_before = store.cold_keys();
+    assert!(cold_before > 0);
+
+    let (dbsize, _) = dispatch(&args(&["DBSIZE"]), &store, &mut conn, &hub).await;
+    assert_eq!(parse_int_resp(&dbsize), 30);
+
+    let (keys_resp, _) = dispatch(&args(&["KEYS", "*"]), &store, &mut conn, &hub).await;
+    assert_eq!(parse_keys_resp(&keys_resp).len(), 30);
+    assert_eq!(store.cold_keys(), cold_before);
+
+    let (exists_resp, _) = dispatch(&args(&["EXISTS", "k00"]), &store, &mut conn, &hub).await;
+    assert_eq!(parse_int_resp(&exists_resp), 1);
+    let (type_resp, _) = dispatch(&args(&["TYPE", "k00"]), &store, &mut conn, &hub).await;
+    assert_eq!(&*type_resp, b"+string\r\n");
+    assert_eq!(store.cold_keys(), cold_before);
+
+    for i in 0..30 {
+        let key = format!("k{i:02}");
+        let expected_val = format!("{i:02}-{}", "x".repeat(97));
+        let expected_resp = format!("${}\r\n{}\r\n", expected_val.len(), expected_val);
+        let (r, _) = dispatch(&args(&["GET", &key]), &store, &mut conn, &hub).await;
+        assert_eq!(&*r, expected_resp.as_bytes());
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn mixed_namespace_policies_evict_cache_and_tier_durable() {
+    let dir = temp_cold_dir();
+    let cold = Arc::new(crate::cold::ColdStore::open(&dir, config::WalSyncMode::Buffer).unwrap());
+    let mut ns_policies = HashMap::new();
+    ns_policies.insert("cache".to_string(), config::EvictionPolicy::Lfu);
+    ns_policies.insert("durable".to_string(), config::EvictionPolicy::TierLfu);
+    let store = Arc::new(
+        StoreShards::new(600, 1)
+            .with_eviction(1.0, config::EvictionPolicy::None, ns_policies)
+            .with_cold_store(cold),
+    );
+    let mut conn = make_conn();
+    let hub = make_hub();
+
+    let durable_payload = "v".repeat(150);
+    for i in 0..5 {
+        let key = format!("durable/d{i}");
+        let (r, _) = dispatch(
+            &args(&["SET", &key, &durable_payload]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
+        assert_eq!(&*r, b"+OK\r\n");
+    }
+    assert!(store.cold_keys() > 0);
+    let (durable_keys, _) = dispatch(&args(&["KEYS", "durable/*"]), &store, &mut conn, &hub).await;
+    assert_eq!(parse_keys_resp(&durable_keys).len(), 5);
+
+    let cache_payload = "c".repeat(60);
+    for i in 0..5 {
+        let key = format!("cache/c{i}");
+        let (r, _) = dispatch(
+            &args(&["SET", &key, &cache_payload]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
+        assert_eq!(&*r, b"+OK\r\n");
+    }
+    let (cache_keys, _) = dispatch(&args(&["KEYS", "cache/*"]), &store, &mut conn, &hub).await;
+    assert!(parse_keys_resp(&cache_keys).len() < 5);
+    let (durable_after, _) = dispatch(&args(&["KEYS", "durable/*"]), &store, &mut conn, &hub).await;
+    assert_eq!(parse_keys_resp(&durable_after).len(), 5);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn wal_persists_mutations_and_recovers_hot_and_cold_keys_across_restart() {
+    let dir = temp_cold_dir();
+    {
+        let cold =
+            Arc::new(crate::cold::ColdStore::open(&dir, config::WalSyncMode::SyncData).unwrap());
+        let store = Arc::new(
+            StoreShards::new(600, 4)
+                .with_eviction(1.0, config::EvictionPolicy::TierLfu, HashMap::new())
+                .with_cold_store(cold),
+        );
+        let mut conn = make_conn();
+        let hub = make_hub();
+
+        for i in 0..10 {
+            let key = format!("str{i}");
+            let val = format!("{i}-{}", "a".repeat(90));
+            dispatch(&args(&["SET", &key, &val]), &store, &mut conn, &hub).await;
+        }
+        dispatch(
+            &args(&["HSET", "myhash", "f1", "v1"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
+        dispatch(
+            &args(&["ZADD", "myzset", "42", "m1"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
+        dispatch(&args(&["EXPIRE", "str0", "3600"]), &store, &mut conn, &hub).await;
+        dispatch(&args(&["DEL", "str9"]), &store, &mut conn, &hub).await;
+        store.flush_cold().unwrap();
+    }
+
+    {
+        let cold =
+            Arc::new(crate::cold::ColdStore::open(&dir, config::WalSyncMode::Buffer).unwrap());
+        let store = Arc::new(
+            StoreShards::new(600, 4)
+                .with_eviction(1.0, config::EvictionPolicy::TierLfu, HashMap::new())
+                .with_cold_store(cold),
+        );
+        let recovered = store.load_from_cold().unwrap();
+        assert_eq!(recovered, 11);
+        assert!(store.cold_keys() > 0);
+
+        let mut conn = make_conn();
+        let hub = make_hub();
+
+        let (deleted, _) = dispatch(&args(&["GET", "str9"]), &store, &mut conn, &hub).await;
+        assert_eq!(&*deleted, b"$-1\r\n");
+
+        let (ttl, _) = dispatch(&args(&["TTL", "str0"]), &store, &mut conn, &hub).await;
+        assert!(parse_int_resp(&ttl) > 3500);
+
+        let (hval, _) = dispatch(&args(&["HGET", "myhash", "f1"]), &store, &mut conn, &hub).await;
+        assert_eq!(&*hval, b"$2\r\nv1\r\n");
+
+        let (zscore, _) =
+            dispatch(&args(&["ZSCORE", "myzset", "m1"]), &store, &mut conn, &hub).await;
+        assert_eq!(&*zscore, b"$2\r\n42\r\n");
+
+        for i in 0..9 {
+            let key = format!("str{i}");
+            let expected_val = format!("{i}-{}", "a".repeat(90));
+            let expected_resp = format!("${}\r\n{}\r\n", expected_val.len(), expected_val);
+            let (r, _) = dispatch(&args(&["GET", &key]), &store, &mut conn, &hub).await;
+            assert_eq!(&*r, expected_resp.as_bytes());
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn auth_and_namespace_pinned_tokens_enforce_isolation() {
+    let store = make_store();
+    let hub = make_hub();
+    let auth = Arc::new(crate::auth::AuthConfig::new(
+        Some("adminpass".to_string()),
+        HashMap::from([
+            ("app1".to_string(), "tok1".to_string()),
+            ("app2".to_string(), "tok2".to_string()),
+        ]),
+    ));
+
+    let mut admin = ConnState::with_config(1, false, Arc::clone(&auth));
+    let mut c1 = ConnState::with_config(2, false, Arc::clone(&auth));
+    let mut c2 = ConnState::with_config(3, false, Arc::clone(&auth));
+
+    let (r, _) = dispatch(&args(&["PING"]), &store, &mut c1, &hub).await;
+    assert!(r.starts_with(b"-NOAUTH"));
+
+    let (r, _) = dispatch(&args(&["AUTH", "wrong"]), &store, &mut c1, &hub).await;
+    assert!(r.starts_with(b"-WRONGPASS"));
+
+    let (r, _) = dispatch(&args(&["AUTH", "tok1"]), &store, &mut c1, &hub).await;
+    assert_eq!(&*r, b"+OK\r\n");
+
+    let (r, _) = dispatch(
+        &args(&["HELLO", "3", "AUTH", "default", "tok2"]),
+        &store,
+        &mut c2,
+        &hub,
+    )
+    .await;
+    assert!(r.starts_with(b"%"));
+
+    dispatch(&args(&["SET", "x", "from-app1"]), &store, &mut c1, &hub).await;
+    dispatch(&args(&["SET", "x", "from-app2"]), &store, &mut c2, &hub).await;
+    dispatch(
+        &args(&["SET", "app2/x", "attempt-escape"]),
+        &store,
+        &mut c1,
+        &hub,
+    )
+    .await;
+
+    let (v1, _) = dispatch(&args(&["GET", "x"]), &store, &mut c1, &hub).await;
+    assert_eq!(&*v1, b"$9\r\nfrom-app1\r\n");
+
+    let (v2, _) = dispatch(&args(&["GET", "x"]), &store, &mut c2, &hub).await;
+    assert_eq!(&*v2, b"$9\r\nfrom-app2\r\n");
+
+    let (k1, _) = dispatch(&args(&["KEYS", "*"]), &store, &mut c1, &hub).await;
+    assert_eq!(parse_keys_resp(&k1), vec!["app2/x", "x"]);
+
+    let (db1, _) = dispatch(&args(&["DBSIZE"]), &store, &mut c1, &hub).await;
+    assert_eq!(parse_int_resp(&db1), 2);
+    let (db2, _) = dispatch(&args(&["DBSIZE"]), &store, &mut c2, &hub).await;
+    assert_eq!(parse_int_resp(&db2), 1);
+
+    let (noperm, _) = dispatch(&args(&["FLUSHALL"]), &store, &mut c1, &hub).await;
+    assert!(noperm.starts_with(b"-NOPERM"));
+
+    dispatch(&args(&["RESET"]), &store, &mut c1, &hub).await;
+    let (after_reset, _) = dispatch(&args(&["GET", "x"]), &store, &mut c1, &hub).await;
+    assert!(after_reset.starts_with(b"-NOAUTH"));
+
+    let (r, _) = dispatch(&args(&["AUTH", "adminpass"]), &store, &mut admin, &hub).await;
+    assert_eq!(&*r, b"+OK\r\n");
+    let (admin_v1, _) = dispatch(&args(&["GET", "app1/x"]), &store, &mut admin, &hub).await;
+    assert_eq!(&*admin_v1, b"$9\r\nfrom-app1\r\n");
+    let (admin_db, _) = dispatch(&args(&["DBSIZE"]), &store, &mut admin, &hub).await;
+    assert_eq!(parse_int_resp(&admin_db), 3);
+    let (flushed, _) = dispatch(&args(&["FLUSHALL"]), &store, &mut admin, &hub).await;
+    assert_eq!(&*flushed, b"+OK\r\n");
+}
+
+#[tokio::test]
+async fn bitmap_setbit_getbit_bitcount_and_bitop() {
+    let store = make_store();
+    let mut conn = make_conn();
+    let hub = make_hub();
+
+    let (r, _) = dispatch(&args(&["SETBIT", "b1", "7", "1"]), &store, &mut conn, &hub).await;
+    assert_eq!(parse_int_resp(&r), 0);
+    let (r, _) = dispatch(&args(&["SETBIT", "b1", "7", "1"]), &store, &mut conn, &hub).await;
+    assert_eq!(parse_int_resp(&r), 1);
+    let (r, _) = dispatch(&args(&["SETBIT", "b1", "0", "1"]), &store, &mut conn, &hub).await;
+    assert_eq!(parse_int_resp(&r), 0);
+    let (r, _) = dispatch(&args(&["GETBIT", "b1", "7"]), &store, &mut conn, &hub).await;
+    assert_eq!(parse_int_resp(&r), 1);
+    let (r, _) = dispatch(&args(&["GETBIT", "b1", "100"]), &store, &mut conn, &hub).await;
+    assert_eq!(parse_int_resp(&r), 0);
+
+    let (r, _) = dispatch(&args(&["BITCOUNT", "b1"]), &store, &mut conn, &hub).await;
+    assert_eq!(parse_int_resp(&r), 2);
+    let (r, _) = dispatch(
+        &args(&["BITCOUNT", "b1", "0", "3", "BIT"]),
+        &store,
+        &mut conn,
+        &hub,
+    )
+    .await;
+    assert_eq!(parse_int_resp(&r), 1);
+
+    dispatch(&args(&["SETBIT", "b2", "7", "1"]), &store, &mut conn, &hub).await;
+    dispatch(&args(&["SETBIT", "b2", "1", "1"]), &store, &mut conn, &hub).await;
+
+    let (len, _) = dispatch(
+        &args(&["BITOP", "AND", "b_and", "b1", "b2"]),
+        &store,
+        &mut conn,
+        &hub,
+    )
+    .await;
+    assert_eq!(parse_int_resp(&len), 1);
+    let (cnt, _) = dispatch(&args(&["BITCOUNT", "b_and"]), &store, &mut conn, &hub).await;
+    assert_eq!(parse_int_resp(&cnt), 1);
+
+    dispatch(
+        &args(&["BITOP", "OR", "b_or", "b1", "b2"]),
+        &store,
+        &mut conn,
+        &hub,
+    )
+    .await;
+    let (cnt, _) = dispatch(&args(&["BITCOUNT", "b_or"]), &store, &mut conn, &hub).await;
+    assert_eq!(parse_int_resp(&cnt), 3);
+
+    dispatch(
+        &args(&["BITOP", "XOR", "b_xor", "b1", "b2"]),
+        &store,
+        &mut conn,
+        &hub,
+    )
+    .await;
+    let (cnt, _) = dispatch(&args(&["BITCOUNT", "b_xor"]), &store, &mut conn, &hub).await;
+    assert_eq!(parse_int_resp(&cnt), 2);
+}
+
+#[tokio::test]
+async fn hyperloglog_pfadd_pfcount_and_pfmerge() {
+    let store = make_store();
+    let mut conn = make_conn();
+    let hub = make_hub();
+
+    let (r, _) = dispatch(
+        &args(&["PFADD", "h1", "a", "b", "c", "d", "a"]),
+        &store,
+        &mut conn,
+        &hub,
+    )
+    .await;
+    assert_eq!(parse_int_resp(&r), 1);
+    let (r, _) = dispatch(&args(&["PFADD", "h1", "a", "b"]), &store, &mut conn, &hub).await;
+    assert_eq!(parse_int_resp(&r), 0);
+
+    let (c1, _) = dispatch(&args(&["PFCOUNT", "h1"]), &store, &mut conn, &hub).await;
+    assert_eq!(parse_int_resp(&c1), 4);
+
+    dispatch(
+        &args(&["PFADD", "h2", "c", "d", "e", "f"]),
+        &store,
+        &mut conn,
+        &hub,
+    )
+    .await;
+    let (union_c, _) = dispatch(&args(&["PFCOUNT", "h1", "h2"]), &store, &mut conn, &hub).await;
+    assert_eq!(parse_int_resp(&union_c), 6);
+
+    let (ok, _) = dispatch(
+        &args(&["PFMERGE", "h3", "h1", "h2"]),
+        &store,
+        &mut conn,
+        &hub,
+    )
+    .await;
+    assert_eq!(&*ok, b"+OK\r\n");
+    let (c3, _) = dispatch(&args(&["PFCOUNT", "h3"]), &store, &mut conn, &hub).await;
+    assert_eq!(parse_int_resp(&c3), 6);
+}
+
+#[tokio::test]
+async fn geo_geoadd_geopos_geodist_and_geosearch() {
+    let store = make_store();
+    let mut conn = make_conn();
+    let hub = make_hub();
+
+    let (added, _) = dispatch(
+        &args(&[
+            "GEOADD",
+            "cities",
+            "13.361389",
+            "38.115556",
+            "Palermo",
+            "15.087269",
+            "37.502669",
+            "Catania",
+        ]),
+        &store,
+        &mut conn,
+        &hub,
+    )
+    .await;
+    assert_eq!(parse_int_resp(&added), 2);
+
+    let (dist_resp, _) = dispatch(
+        &args(&["GEODIST", "cities", "Palermo", "Catania", "km"]),
+        &store,
+        &mut conn,
+        &hub,
+    )
+    .await;
+    let dist_str = std::str::from_utf8(&dist_resp)
+        .unwrap()
+        .lines()
+        .nth(1)
+        .unwrap();
+    let dist_km: f64 = dist_str.parse().unwrap();
+    assert!((dist_km - 166.2742).abs() < 0.1, "got {dist_km}");
+
+    let (pos_resp, _) = dispatch(
+        &args(&["GEOPOS", "cities", "Palermo", "Missing"]),
+        &store,
+        &mut conn,
+        &hub,
+    )
+    .await;
+    let pos_text = String::from_utf8_lossy(&pos_resp);
+    assert!(pos_text.contains("13.3613"));
+    assert!(pos_text.contains("$-1"));
+
+    let (search_resp, _) = dispatch(
+        &args(&[
+            "GEOSEARCH",
+            "cities",
+            "FROMLONLAT",
+            "15",
+            "37",
+            "BYRADIUS",
+            "200",
+            "km",
+            "ASC",
+        ]),
+        &store,
+        &mut conn,
+        &hub,
+    )
+    .await;
+    assert_eq!(parse_keys_resp(&search_resp), vec!["Catania", "Palermo"]);
+}
+
+#[tokio::test]
+async fn stream_xadd_xlen_xrange_xrevrange_xdel_xtrim_xread_and_wal() {
+    let dir = temp_cold_dir();
+    {
+        let cold =
+            Arc::new(crate::cold::ColdStore::open(&dir, config::WalSyncMode::SyncData).unwrap());
+        let store =
+            Arc::new(StoreShards::new(config::DEFAULT_MEMORY_LIMIT, 4).with_cold_store(cold));
+        let mut conn = make_conn();
+        let hub = make_hub();
+
+        let (id1, _) = dispatch(
+            &args(&["XADD", "events", "1000-0", "kind", "login"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
+        assert_eq!(&*id1, b"$6\r\n1000-0\r\n");
+
+        dispatch(
+            &args(&["XADD", "events", "1000-1", "kind", "click"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
+        dispatch(
+            &args(&["XADD", "events", "2000-0", "kind", "logout"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
+
+        let (t, _) = dispatch(&args(&["TYPE", "events"]), &store, &mut conn, &hub).await;
+        assert_eq!(&*t, b"+stream\r\n");
+
+        let (len, _) = dispatch(&args(&["XLEN", "events"]), &store, &mut conn, &hub).await;
+        assert_eq!(parse_int_resp(&len), 3);
+
+        let (range, _) = dispatch(
+            &args(&["XRANGE", "events", "-", "+", "COUNT", "2"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
+        let range_s = String::from_utf8_lossy(&range);
+        assert!(
+            range_s.contains("1000-0") && range_s.contains("1000-1") && !range_s.contains("2000-0")
+        );
+
+        let (rev, _) = dispatch(
+            &args(&["XREVRANGE", "events", "+", "-", "COUNT", "1"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
+        assert!(String::from_utf8_lossy(&rev).contains("2000-0"));
+
+        let (read, _) = dispatch(
+            &args(&["XREAD", "STREAMS", "events", "1000-0"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
+        let read_s = String::from_utf8_lossy(&read);
+        assert!(
+            read_s.contains("1000-1") && read_s.contains("2000-0") && !read_s.contains("1000-0")
+        );
+
+        let (deleted, _) = dispatch(
+            &args(&["XDEL", "events", "1000-1"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
+        assert_eq!(parse_int_resp(&deleted), 1);
+
+        let (trimmed, _) = dispatch(
+            &args(&["XTRIM", "events", "MAXLEN", "1"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
+        assert_eq!(parse_int_resp(&trimmed), 1);
+        store.flush_cold().unwrap();
+    }
+
+    {
+        let cold =
+            Arc::new(crate::cold::ColdStore::open(&dir, config::WalSyncMode::Buffer).unwrap());
+        let store =
+            Arc::new(StoreShards::new(config::DEFAULT_MEMORY_LIMIT, 4).with_cold_store(cold));
+        assert_eq!(store.load_from_cold().unwrap(), 1);
+
+        let mut conn = make_conn();
+        let hub = make_hub();
+        let (len, _) = dispatch(&args(&["XLEN", "events"]), &store, &mut conn, &hub).await;
+        assert_eq!(parse_int_resp(&len), 1);
+        let (range, _) = dispatch(
+            &args(&["XRANGE", "events", "-", "+"]),
+            &store,
+            &mut conn,
+            &hub,
+        )
+        .await;
+        assert!(String::from_utf8_lossy(&range).contains("2000-0"));
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn zrevrange_and_zrange_rev_index_from_highest_score() {
     let store = make_store();
@@ -3975,4 +4530,742 @@ async fn multi_queue_error_aborts_exec_and_quit_propagates() {
     let (resp, quit) = dispatch(&args(&["EXEC"]), &store, &mut conn, &hub).await;
     assert!(resp.starts_with(b"*2\r\n"));
     assert!(quit);
+}
+
+#[tokio::test]
+async fn set_supports_nx_xx_get_keepttl_exat_pxat() {
+    let store = make_store();
+    let hub = make_hub();
+    let mut conn = make_conn();
+
+    assert_eq!(
+        &*dispatch(
+            &args(&["SET", "lock", "owner1", "NX", "PX", "30000"]),
+            &store,
+            &mut conn,
+            &hub
+        )
+        .await
+        .0,
+        b"+OK\r\n"
+    );
+    assert_eq!(
+        &*dispatch(
+            &args(&["SET", "lock", "owner2", "NX", "GET"]),
+            &store,
+            &mut conn,
+            &hub
+        )
+        .await
+        .0,
+        b"$6\r\nowner1\r\n"
+    );
+    assert_eq!(
+        &*dispatch(&args(&["GET", "lock"]), &store, &mut conn, &hub)
+            .await
+            .0,
+        b"$6\r\nowner1\r\n"
+    );
+
+    assert_eq!(
+        &*dispatch(
+            &args(&["SET", "missing", "v", "XX"]),
+            &store,
+            &mut conn,
+            &hub
+        )
+        .await
+        .0,
+        b"$-1\r\n"
+    );
+    assert_eq!(
+        &*dispatch(
+            &args(&["SET", "lock", "owner2", "XX", "GET", "KEEPTTL"]),
+            &store,
+            &mut conn,
+            &hub
+        )
+        .await
+        .0,
+        b"$6\r\nowner1\r\n"
+    );
+    let ttl_resp = dispatch(&args(&["PTTL", "lock"]), &store, &mut conn, &hub)
+        .await
+        .0;
+    let ttl_str = std::str::from_utf8(&ttl_resp).unwrap();
+    let ttl_ms: i64 = ttl_str
+        .trim_start_matches(':')
+        .trim_end_matches("\r\n")
+        .parse()
+        .unwrap();
+    assert!(ttl_ms > 0 && ttl_ms <= 30_000);
+
+    let future_sec = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 60)
+        .to_string();
+    assert_eq!(
+        &*dispatch(
+            &args(&["SET", "exat_k", "v", "EXAT", &future_sec]),
+            &store,
+            &mut conn,
+            &hub
+        )
+        .await
+        .0,
+        b"+OK\r\n"
+    );
+    assert_eq!(
+        &*dispatch(&args(&["GET", "exat_k"]), &store, &mut conn, &hub)
+            .await
+            .0,
+        b"$1\r\nv\r\n"
+    );
+
+    assert_eq!(
+        &*dispatch(
+            &args(&["SET", "exat_k", "v2", "GET", "PXAT", "1"]),
+            &store,
+            &mut conn,
+            &hub
+        )
+        .await
+        .0,
+        b"$1\r\nv\r\n"
+    );
+    assert_eq!(
+        &*dispatch(&args(&["GET", "exat_k"]), &store, &mut conn, &hub)
+            .await
+            .0,
+        b"$-1\r\n"
+    );
+
+    assert!(
+        dispatch(
+            &args(&["SET", "k", "v", "NX", "XX"]),
+            &store,
+            &mut conn,
+            &hub
+        )
+        .await
+        .0
+        .starts_with(b"-ERR syntax")
+    );
+    assert!(
+        dispatch(
+            &args(&["SET", "k", "v", "EX", "10", "KEEPTTL"]),
+            &store,
+            &mut conn,
+            &hub
+        )
+        .await
+        .0
+        .starts_with(b"-ERR syntax")
+    );
+
+    dispatch(&args(&["HSET", "hkey", "f", "1"]), &store, &mut conn, &hub).await;
+    assert!(
+        dispatch(&args(&["SET", "hkey", "v", "GET"]), &store, &mut conn, &hub)
+            .await
+            .0
+            .starts_with(b"-WRONGTYPE")
+    );
+}
+
+#[tokio::test]
+async fn namespace_memory_quota_isolates_tenants_and_triggers_scoped_eviction() {
+    let mut limits = HashMap::new();
+    limits.insert("tenantA".to_string(), 64);
+    limits.insert("tenantB".to_string(), 64);
+
+    let mut policies = HashMap::new();
+    policies.insert("tenantB".to_string(), crate::config::EvictionPolicy::Lfu);
+
+    let store = Arc::new(
+        StoreShards::new(1024 * 1024, 4)
+            .with_namespace_memory_limits(limits)
+            .with_eviction(1.0, crate::config::EvictionPolicy::None, policies),
+    );
+    let hub = make_hub();
+    let mut conn = make_conn();
+
+    assert_eq!(
+        &*dispatch(
+            &args(&["SET", "tenantA/k1", "123456789012345678901234567890"]),
+            &store,
+            &mut conn,
+            &hub
+        )
+        .await
+        .0,
+        b"+OK\r\n"
+    );
+    assert!(
+        dispatch(
+            &args(&["SET", "tenantA/k2", "123456789012345678901234567890"]),
+            &store,
+            &mut conn,
+            &hub
+        )
+        .await
+        .0
+        .starts_with(b"-ERR OOM")
+    );
+
+    assert_eq!(
+        &*dispatch(
+            &args(&["SET", "tenantB/k1", "123456789012345678901234567890"]),
+            &store,
+            &mut conn,
+            &hub
+        )
+        .await
+        .0,
+        b"+OK\r\n"
+    );
+    assert_eq!(
+        &*dispatch(
+            &args(&["SET", "tenantB/k2", "123456789012345678901234567890"]),
+            &store,
+            &mut conn,
+            &hub
+        )
+        .await
+        .0,
+        b"+OK\r\n"
+    );
+    assert_eq!(
+        &*dispatch(&args(&["GET", "tenantA/k1"]), &store, &mut conn, &hub)
+            .await
+            .0,
+        b"$30\r\n123456789012345678901234567890\r\n"
+    );
+}
+
+#[tokio::test]
+async fn blpop_and_brpop_block_until_push_or_timeout() {
+    let store = make_store();
+    let hub = make_hub();
+    let mut conn1 = make_conn();
+
+    let (timeout_resp, _) =
+        dispatch(&args(&["BLPOP", "q1", "0.05"]), &store, &mut conn1, &hub).await;
+    assert_eq!(&*timeout_resp, b"*-1\r\n");
+
+    let store_bg = Arc::clone(&store);
+    let hub_bg = hub.clone();
+    let waiter = tokio::spawn(async move {
+        let mut conn = make_conn();
+        dispatch(
+            &args(&["BLPOP", "q1", "q2", "2"]),
+            &store_bg,
+            &mut conn,
+            &hub_bg,
+        )
+        .await
+        .0
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    dispatch(
+        &args(&["RPUSH", "q2", "job1", "job2"]),
+        &store,
+        &mut conn1,
+        &hub,
+    )
+    .await;
+
+    let popped = waiter.await.unwrap();
+    assert_eq!(&*popped, b"*2\r\n$2\r\nq2\r\n$4\r\njob1\r\n");
+
+    let (right_pop, _) = dispatch(&args(&["BRPOP", "q2", "1"]), &store, &mut conn1, &hub).await;
+    assert_eq!(&*right_pop, b"*2\r\n$2\r\nq2\r\n$4\r\njob2\r\n");
+}
+
+#[tokio::test]
+async fn stream_consumer_groups_and_xread_block() {
+    let store = make_store();
+    let hub = make_hub();
+    let mut conn = make_conn();
+
+    assert_eq!(
+        &*dispatch(
+            &args(&["XGROUP", "CREATE", "events", "workers", "0", "MKSTREAM"]),
+            &store,
+            &mut conn,
+            &hub
+        )
+        .await
+        .0,
+        b"+OK\r\n"
+    );
+    assert!(
+        dispatch(
+            &args(&["XGROUP", "CREATE", "events", "workers", "0"]),
+            &store,
+            &mut conn,
+            &hub
+        )
+        .await
+        .0
+        .starts_with(b"-BUSYGROUP")
+    );
+
+    let (id1_resp, _) = dispatch(
+        &args(&["XADD", "events", "100-1", "type", "signup"]),
+        &store,
+        &mut conn,
+        &hub,
+    )
+    .await;
+    assert_eq!(&*id1_resp, b"$5\r\n100-1\r\n");
+    dispatch(
+        &args(&["XADD", "events", "100-2", "type", "order"]),
+        &store,
+        &mut conn,
+        &hub,
+    )
+    .await;
+
+    let (read1, _) = dispatch(
+        &args(&[
+            "XREADGROUP",
+            "GROUP",
+            "workers",
+            "c1",
+            "COUNT",
+            "1",
+            "STREAMS",
+            "events",
+            ">",
+        ]),
+        &store,
+        &mut conn,
+        &hub,
+    )
+    .await;
+    let read1_s = String::from_utf8_lossy(&read1);
+    assert!(read1_s.contains("100-1") && read1_s.contains("signup") && !read1_s.contains("100-2"));
+
+    let (read2, _) = dispatch(
+        &args(&[
+            "XREADGROUP",
+            "GROUP",
+            "workers",
+            "c2",
+            "STREAMS",
+            "events",
+            ">",
+        ]),
+        &store,
+        &mut conn,
+        &hub,
+    )
+    .await;
+    let read2_s = String::from_utf8_lossy(&read2);
+    assert!(read2_s.contains("100-2") && read2_s.contains("order"));
+
+    let (pending, _) = dispatch(
+        &args(&["XPENDING", "events", "workers"]),
+        &store,
+        &mut conn,
+        &hub,
+    )
+    .await;
+    let pending_s = String::from_utf8_lossy(&pending);
+    assert!(pending_s.contains(":2\r\n"));
+    assert!(pending_s.contains("100-1") && pending_s.contains("100-2"));
+
+    let (acked, _) = dispatch(
+        &args(&["XACK", "events", "workers", "100-1"]),
+        &store,
+        &mut conn,
+        &hub,
+    )
+    .await;
+    assert_eq!(&*acked, b":1\r\n");
+
+    let (pending_ext, _) = dispatch(
+        &args(&["XPENDING", "events", "workers", "-", "+", "10"]),
+        &store,
+        &mut conn,
+        &hub,
+    )
+    .await;
+    let pending_ext_s = String::from_utf8_lossy(&pending_ext);
+    assert!(pending_ext_s.contains("100-2") && !pending_ext_s.contains("100-1"));
+
+    let store_bg = Arc::clone(&store);
+    let hub_bg = hub.clone();
+    let blocker = tokio::spawn(async move {
+        let mut c = make_conn();
+        dispatch(
+            &args(&["XREAD", "BLOCK", "2000", "STREAMS", "events", "$"]),
+            &store_bg,
+            &mut c,
+            &hub_bg,
+        )
+        .await
+        .0
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    dispatch(
+        &args(&["XADD", "events", "100-3", "type", "live"]),
+        &store,
+        &mut conn,
+        &hub,
+    )
+    .await;
+    let live_resp = blocker.await.unwrap();
+    let live_s = String::from_utf8_lossy(&live_resp);
+    assert!(live_s.contains("100-3") && live_s.contains("live"));
+
+    let (destroyed, _) = dispatch(
+        &args(&["XGROUP", "DESTROY", "events", "workers"]),
+        &store,
+        &mut conn,
+        &hub,
+    )
+    .await;
+    assert_eq!(&*destroyed, b":1\r\n");
+}
+
+#[tokio::test]
+async fn lua_eval_evalsha_script_and_namespace_isolation() {
+    let store = make_store();
+    let hub = make_hub();
+    let mut conn = make_conn();
+
+    let lock_script = r#"
+        if redis.call("GET", KEYS[1]) == ARGV[1] then
+            return redis.call("DEL", KEYS[1])
+        else
+            return 0
+        end
+    "#;
+
+    let (sha_resp, _) = dispatch(
+        &args(&["SCRIPT", "LOAD", lock_script]),
+        &store,
+        &mut conn,
+        &hub,
+    )
+    .await;
+    let sha_str = std::str::from_utf8(&sha_resp).unwrap();
+    let sha = sha_str.lines().nth(1).unwrap().to_string();
+    assert_eq!(sha.len(), 40);
+
+    let (exists_resp, _) = dispatch(
+        &args(&[
+            "SCRIPT",
+            "EXISTS",
+            &sha,
+            "0000000000000000000000000000000000000000",
+        ]),
+        &store,
+        &mut conn,
+        &hub,
+    )
+    .await;
+    assert_eq!(&*exists_resp, b"*2\r\n:1\r\n:0\r\n");
+
+    dispatch(&args(&["SET", "mylock", "tok1"]), &store, &mut conn, &hub).await;
+    let (wrong_tok, _) = dispatch(
+        &args(&["EVALSHA", &sha, "1", "mylock", "tok2"]),
+        &store,
+        &mut conn,
+        &hub,
+    )
+    .await;
+    assert_eq!(&*wrong_tok, b":0\r\n");
+
+    let (right_tok, _) = dispatch(
+        &args(&["EVALSHA", &sha, "1", "mylock", "tok1"]),
+        &store,
+        &mut conn,
+        &hub,
+    )
+    .await;
+    assert_eq!(&*right_tok, b":1\r\n");
+    assert_eq!(
+        &*dispatch(&args(&["GET", "mylock"]), &store, &mut conn, &hub)
+            .await
+            .0,
+        b"$-1\r\n"
+    );
+
+    let (pcall_resp, _) = dispatch(
+        &args(&[
+            "EVAL",
+            "redis.call('HSET', KEYS[1], 'f', '1'); local r = redis.pcall('GET', KEYS[1]); return r.err",
+            "1",
+            "h1",
+        ]),
+        &store,
+        &mut conn,
+        &hub,
+    )
+    .await;
+    assert!(String::from_utf8_lossy(&pcall_resp).contains("WRONGTYPE"));
+
+    let mut ns_tokens = HashMap::new();
+    ns_tokens.insert("tenant1".to_string(), "sec1".to_string());
+    let auth_cfg = Arc::new(crate::auth::AuthConfig::new(None, ns_tokens));
+    let mut pinned = ConnState::with_config(2, false, auth_cfg);
+    dispatch(&args(&["AUTH", "sec1"]), &store, &mut pinned, &hub).await;
+
+    dispatch(
+        &args(&[
+            "EVAL",
+            "redis.call('SET', KEYS[1], ARGV[1]); return redis.call('GET', KEYS[1])",
+            "1",
+            "item",
+            "val1",
+        ]),
+        &store,
+        &mut pinned,
+        &hub,
+    )
+    .await;
+    assert_eq!(
+        &*dispatch(&args(&["GET", "tenant1/item"]), &store, &mut conn, &hub)
+            .await
+            .0,
+        b"$4\r\nval1\r\n"
+    );
+    assert_eq!(
+        &*dispatch(&args(&["GET", "item"]), &store, &mut conn, &hub)
+            .await
+            .0,
+        b"$-1\r\n"
+    );
+
+    assert_eq!(
+        &*dispatch(&args(&["SCRIPT", "FLUSH"]), &store, &mut conn, &hub)
+            .await
+            .0,
+        b"+OK\r\n"
+    );
+    let (missing, _) = dispatch(
+        &args(&["EVALSHA", &sha, "1", "mylock", "tok1"]),
+        &store,
+        &mut conn,
+        &hub,
+    )
+    .await;
+    assert!(missing.starts_with(b"-NOSCRIPT"));
+}
+
+#[tokio::test]
+async fn save_bgsave_and_lastsave_write_reloadable_checkpoint() {
+    let store = make_store();
+    let hub = make_hub();
+    let mut conn = make_conn();
+
+    let dir = std::env::temp_dir().join(format!(
+        "kvns_backup_test_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let save_path = dir.join("snap.bin");
+    let bgsave_path = dir.join("bgsnap.bin");
+
+    dispatch(&args(&["SET", "ns1/k1", "v1"]), &store, &mut conn, &hub).await;
+    dispatch(
+        &args(&["HSET", "ns1/h1", "f1", "val"]),
+        &store,
+        &mut conn,
+        &hub,
+    )
+    .await;
+
+    let (save_resp, _) = dispatch(
+        &args(&["SAVE", save_path.to_str().unwrap()]),
+        &store,
+        &mut conn,
+        &hub,
+    )
+    .await;
+    assert_eq!(&*save_resp, b"+OK\r\n");
+
+    let (lastsave_resp, _) = dispatch(&args(&["LASTSAVE"]), &store, &mut conn, &hub).await;
+    let ts: i64 = std::str::from_utf8(&lastsave_resp)
+        .unwrap()
+        .trim_start_matches(':')
+        .trim_end_matches("\r\n")
+        .parse()
+        .unwrap();
+    assert!(ts > 0);
+
+    let loaded = crate::persist::load(&save_path, 1024 * 1024).unwrap();
+    assert_eq!(
+        loaded.entries["ns1"]["k1"].value.as_string(),
+        Some(&b"v1"[..])
+    );
+
+    let (bg_resp, _) = dispatch(
+        &args(&["BGSAVE", bgsave_path.to_str().unwrap()]),
+        &store,
+        &mut conn,
+        &hub,
+    )
+    .await;
+    assert_eq!(&*bg_resp, b"+Background saving started\r\n");
+
+    for _ in 0..40 {
+        if bgsave_path.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(bgsave_path.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn primary_replica_replication_full_sync_delta_and_promotion() {
+    use tokio::net::TcpListener;
+    use tokio::sync::Semaphore;
+
+    let primary_store = make_store();
+    let primary_hub = make_hub();
+    let mut primary_conn = make_conn();
+
+    dispatch(
+        &args(&["SET", "app/seed", "initial"]),
+        &primary_store,
+        &mut primary_conn,
+        &primary_hub,
+    )
+    .await;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary_addr = listener.local_addr().unwrap();
+    let primary_store_srv = Arc::clone(&primary_store);
+    let primary_hub_srv = primary_hub.clone();
+    let limiter = Arc::new(Semaphore::new(32));
+    let server_task = tokio::spawn(async move {
+        let limits = crate::server::ServerLimits {
+            resp: crate::resp::RespLimits::default(),
+            idle_timeout: None,
+            write_timeout: None,
+            enable_debug: false,
+            auth: Arc::new(crate::auth::AuthConfig::default()),
+        };
+        while let Ok((stream, _)) = listener.accept().await {
+            let permit = Arc::clone(&limiter).acquire_owned().await.unwrap();
+            tokio::spawn(crate::server::handle_connection(
+                stream,
+                Arc::clone(&primary_store_srv),
+                limits.clone(),
+                permit,
+                primary_hub_srv.clone(),
+            ));
+        }
+    });
+
+    let replica_store = make_store();
+    let replica_hub = make_hub();
+    let mut replica_conn = make_conn();
+
+    let port_str = primary_addr.port().to_string();
+    let (rep_resp, _) = dispatch(
+        &args(&["REPLICAOF", "127.0.0.1", &port_str]),
+        &replica_store,
+        &mut replica_conn,
+        &replica_hub,
+    )
+    .await;
+    assert_eq!(&*rep_resp, b"+OK\r\n");
+
+    let mut synced_seed = false;
+    for _ in 0..40 {
+        let (v, _) = dispatch(
+            &args(&["GET", "app/seed"]),
+            &replica_store,
+            &mut replica_conn,
+            &replica_hub,
+        )
+        .await;
+        if &*v == b"$7\r\ninitial\r\n" {
+            synced_seed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(synced_seed, "replica did not receive initial snapshot");
+
+    dispatch(
+        &args(&["SET", "app/live", "delta1"]),
+        &primary_store,
+        &mut primary_conn,
+        &primary_hub,
+    )
+    .await;
+    dispatch(
+        &args(&["DEL", "app/seed"]),
+        &primary_store,
+        &mut primary_conn,
+        &primary_hub,
+    )
+    .await;
+
+    let mut synced_delta = false;
+    for _ in 0..40 {
+        let (v1, _) = dispatch(
+            &args(&["GET", "app/live"]),
+            &replica_store,
+            &mut replica_conn,
+            &replica_hub,
+        )
+        .await;
+        let (v2, _) = dispatch(
+            &args(&["GET", "app/seed"]),
+            &replica_store,
+            &mut replica_conn,
+            &replica_hub,
+        )
+        .await;
+        if &*v1 == b"$6\r\ndelta1\r\n" && &*v2 == b"$-1\r\n" {
+            synced_delta = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(synced_delta, "replica did not receive streaming delta");
+
+    let (role_rep, _) = dispatch(
+        &args(&["ROLE"]),
+        &replica_store,
+        &mut replica_conn,
+        &replica_hub,
+    )
+    .await;
+    let role_rep_s = String::from_utf8_lossy(&role_rep);
+    assert!(role_rep_s.contains("slave") && role_rep_s.contains("connected"));
+
+    let (promote_resp, _) = dispatch(
+        &args(&["REPLICAOF", "NO", "ONE"]),
+        &replica_store,
+        &mut replica_conn,
+        &replica_hub,
+    )
+    .await;
+    assert_eq!(&*promote_resp, b"+OK\r\n");
+
+    let (role_master, _) = dispatch(
+        &args(&["ROLE"]),
+        &replica_store,
+        &mut replica_conn,
+        &replica_hub,
+    )
+    .await;
+    assert!(String::from_utf8_lossy(&role_master).contains("master"));
+
+    server_task.abort();
 }

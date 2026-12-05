@@ -26,10 +26,12 @@ ENV KVNS_HOST=0.0.0.0 \
     KVNS_PORT=6480 \
     KVNS_METRICS_HOST=0.0.0.0 \
     KVNS_METRICS_PORT=9090 \
-    KVNS_PERSIST_PATH=/data/kvns.db
+    KVNS_DATA_DIR=/data/kvns
 
 EXPOSE 6480 9090
 
 VOLUME ["/data"]
+
+HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 CMD ["kvns", "--healthcheck"]
 
 ENTRYPOINT ["kvns"]

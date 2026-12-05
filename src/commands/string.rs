@@ -17,66 +17,191 @@ use crate::store::{
     Db, Entry, Store, StoreMetrics, checked_deadline_after, checked_deadline_from_unix,
 };
 
+enum SetExpiry {
+    Deadline(Instant),
+    AlreadyExpired,
+    KeepTtl,
+}
+
+fn parse_positive_u64(raw: &[u8]) -> Result<u64, std::borrow::Cow<'static, [u8]>> {
+    match std::str::from_utf8(raw)
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+    {
+        Some(v) if v > 0 => Ok(v),
+        _ => Err(resp_err_invalid_expire_time()),
+    }
+}
+
 pub(crate) async fn cmd_set(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static, [u8]> {
-    let start = Instant::now();
-    if args.len() != 3 && args.len() != 5 {
+    if args.len() < 3 {
         return wrong_args(&args[0]);
     }
     let (ns, key) = parse_ns_key(&args[1]);
     let value = args[2].clone();
+    if value.len() > MAX_STRING_SIZE {
+        return resp_err("string exceeds maximum allowed size");
+    }
 
-    let ttl = if args.len() == 5 {
-        let amount: u64 = match std::str::from_utf8(&args[4])
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
+    let mut nx = false;
+    let mut xx = false;
+    let mut get = false;
+    let mut expiry_opt: Option<SetExpiry> = None;
+
+    let mut i = 3;
+    while i < args.len() {
+        let opt = &args[i];
+        if opt.eq_ignore_ascii_case(b"NX") {
+            if nx || xx {
+                return resp_err_syntax();
+            }
+            nx = true;
+            i += 1;
+        } else if opt.eq_ignore_ascii_case(b"XX") {
+            if nx || xx {
+                return resp_err_syntax();
+            }
+            xx = true;
+            i += 1;
+        } else if opt.eq_ignore_ascii_case(b"GET") {
+            get = true;
+            i += 1;
+        } else if opt.eq_ignore_ascii_case(b"KEEPTTL") {
+            if expiry_opt.is_some() {
+                return resp_err_syntax();
+            }
+            expiry_opt = Some(SetExpiry::KeepTtl);
+            i += 1;
+        } else if opt.eq_ignore_ascii_case(b"EX")
+            || opt.eq_ignore_ascii_case(b"PX")
+            || opt.eq_ignore_ascii_case(b"EXAT")
+            || opt.eq_ignore_ascii_case(b"PXAT")
         {
-            Some(v) if v > 0 => v,
-            _ => return resp_err_invalid_expire_time(),
-        };
-        if args[3].eq_ignore_ascii_case(b"PX") {
-            Some(Duration::from_millis(amount))
-        } else if args[3].eq_ignore_ascii_case(b"EX") {
-            Some(Duration::from_secs(amount))
+            if expiry_opt.is_some() || i + 1 >= args.len() {
+                return resp_err_syntax();
+            }
+            let amount = match parse_positive_u64(&args[i + 1]) {
+                Ok(v) => v,
+                Err(err) => return err,
+            };
+            let parsed = if opt.eq_ignore_ascii_case(b"EX") {
+                match checked_deadline_after(Instant::now(), Duration::from_secs(amount)) {
+                    Some(d) => SetExpiry::Deadline(d),
+                    None => return resp_err_invalid_expire_time(),
+                }
+            } else if opt.eq_ignore_ascii_case(b"PX") {
+                match checked_deadline_after(Instant::now(), Duration::from_millis(amount)) {
+                    Some(d) => SetExpiry::Deadline(d),
+                    None => return resp_err_invalid_expire_time(),
+                }
+            } else {
+                let dur = if opt.eq_ignore_ascii_case(b"EXAT") {
+                    Duration::from_secs(amount)
+                } else {
+                    Duration::from_millis(amount)
+                };
+                let now = Instant::now();
+                match checked_deadline_from_unix(dur) {
+                    Some(d) if d <= now => SetExpiry::AlreadyExpired,
+                    Some(d) => SetExpiry::Deadline(d),
+                    None => return resp_err_invalid_expire_time(),
+                }
+            };
+            expiry_opt = Some(parsed);
+            i += 2;
         } else {
             return resp_err_syntax();
         }
-    } else {
-        None
-    };
-
-    let expiry = match ttl {
-        None => None,
-        Some(d) => match checked_deadline_after(Instant::now(), d) {
-            Some(deadline) => Some(deadline),
-            None => return resp_err_invalid_expire_time(),
-        },
-    };
+    }
 
     let value_len = value.len();
-    let entry = Entry::with_expiry(value, expiry);
-
     let mut db = store.write_shard(&ns, &key);
-    if !check_oom(&mut db, &ns, &key, value_len) {
-        return resp_err_oom();
+
+    let (exists, prev_bytes, prev_expiry, had_expired) = match db
+        .entries
+        .get::<str>(ns.as_ref())
+        .and_then(|m| m.get::<str>(key.as_ref()))
+    {
+        Some(existing) if !existing.is_expired() => {
+            let prev = if get {
+                match existing.value.as_string() {
+                    Some(b) => Some(b.to_vec()),
+                    None => return resp_wrongtype(),
+                }
+            } else {
+                None
+            };
+            (true, prev, existing.expiry, false)
+        }
+        Some(_) => (false, None, None, true),
+        None => (false, None, None, false),
+    };
+
+    if had_expired {
+        let (_, m) = db.delete_any_deferred(ns.as_ref(), key.as_ref());
+        m.emit();
     }
+
+    if (nx && exists) || (xx && !exists) {
+        return match prev_bytes {
+            Some(bytes) => resp_bulk(&bytes),
+            None => resp_null(),
+        };
+    }
+
+    if matches!(expiry_opt, Some(SetExpiry::AlreadyExpired)) {
+        if exists {
+            let (_, m) = db.delete_any_deferred(ns.as_ref(), key.as_ref());
+            drop(db);
+            m.emit();
+        }
+        return if get {
+            match prev_bytes {
+                Some(bytes) => resp_bulk(&bytes),
+                None => resp_null(),
+            }
+        } else {
+            resp_ok()
+        };
+    }
+
+    let expiry = match expiry_opt {
+        None => None,
+        Some(SetExpiry::Deadline(d)) => Some(d),
+        Some(SetExpiry::KeepTtl) => prev_expiry,
+        Some(SetExpiry::AlreadyExpired) => unreachable!(),
+    };
+
+    if !check_oom(&mut db, &ns, &key, value_len) {
+        let net = db.net_delta(&ns, &key, value_len);
+        drop(db);
+        if !store.evict_across_shards(&ns, net) {
+            return resp_err_oom();
+        }
+        db = store.write_shard(&ns, &key);
+        if !check_oom(&mut db, &ns, &key, value_len) {
+            return resp_err_oom();
+        }
+    }
+
+    let entry = Entry::with_expiry(value, expiry);
     let m = db.put_deferred(ns.as_ref(), key.as_ref(), entry);
     drop(db);
-    // Emit Prometheus gauges after releasing the write lock to reduce contention.
     m.emit();
-    debug!(namespace = %ns, key = %key, ttl = ?ttl, "SET");
+    debug!(namespace = %ns, key = %key, "SET");
 
     if let Some(deadline) = expiry {
         schedule_expiry(store, ns.as_ref(), key.as_ref(), deadline);
     }
 
-    let metric_ns = store.metric_namespace(&ns);
-    metrics::histogram!(
-        "kvns_command_duration_seconds",
-        "command" => "set",
-        "namespace" => metric_ns
-    )
-    .record(start.elapsed().as_secs_f64());
-    resp_ok()
+    if get {
+        match prev_bytes {
+            Some(bytes) => resp_bulk(&bytes),
+            None => resp_null(),
+        }
+    } else {
+        resp_ok()
+    }
 }
 
 pub(super) async fn cmd_get(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static, [u8]> {
@@ -120,9 +245,25 @@ pub(super) async fn cmd_get(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow
     };
 
     match read_state {
-        ReadGet::Missing => resp_null(),
+        ReadGet::Missing => {
+            let metric_ns = store.metric_namespace(&ns);
+            metrics::counter!(
+                "kvns_keyspace_lookups_total",
+                "namespace" => metric_ns,
+                "result" => "miss"
+            )
+            .increment(1);
+            resp_null()
+        }
         ReadGet::Expired => {
             cleanup_expired_key(store, &ns, &key).await;
+            let metric_ns = store.metric_namespace(&ns);
+            metrics::counter!(
+                "kvns_keyspace_lookups_total",
+                "namespace" => metric_ns,
+                "result" => "miss"
+            )
+            .increment(1);
             resp_null()
         }
         ReadGet::WrongType => resp_wrongtype(),
@@ -131,6 +272,13 @@ pub(super) async fn cmd_get(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow
                 let mut db = store.write_shard(&ns, &key);
                 db.mark_ear(&ns, &key);
             }
+            let metric_ns = store.metric_namespace(&ns);
+            metrics::counter!(
+                "kvns_keyspace_lookups_total",
+                "namespace" => metric_ns,
+                "result" => "hit"
+            )
+            .increment(1);
             resp
         }
     }
@@ -479,6 +627,7 @@ pub(super) async fn cmd_getex(args: &[Vec<u8>], store: &Store) -> std::borrow::C
         entry.expiry = new_exp;
         let deadline = new_exp;
         db.touch_key_version(&ns, &key);
+        db.persist_entry_if_configured(&ns, &key);
         drop(db);
         if let Some(d) = deadline {
             schedule_expiry(store, ns.as_ref(), key.as_ref(), d);

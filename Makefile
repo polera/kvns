@@ -1,6 +1,6 @@
 .DEFAULT_GOAL := help
 
-.PHONY: help build release check checks audit tools test lint fmt fmt-check clean run benchmark benchmark-sharded benchmark-compare \
+.PHONY: help build release check checks audit tools test lint fmt fmt-check clean run bench benchmark \
 	podman-build podman-run podman-compose-up podman-compose-down podman-compose-logs \
 	podman-login-ghcr podman-push-ghcr
 
@@ -41,7 +41,7 @@ test: ## Run tests
 	$(CARGO_ENV) cargo test
 
 lint: ## Run clippy lints
-	$(CARGO_ENV) cargo clippy --tests -- -D warnings
+	$(CARGO_ENV) cargo clippy --all-targets -- -D warnings
 
 fmt: ## Format source code
 	$(CARGO_ENV) cargo fmt
@@ -55,14 +55,11 @@ clean: ## Remove build artifacts
 run: ## Run the server
 	$(CARGO_ENV) cargo run
 
-benchmark: ## Run benchmark
+bench: ## Run Criterion microbenchmarks
+	$(CARGO_ENV) cargo bench --bench hotpath
+
+benchmark: ## Run memtier benchmark suite
 	./scripts/benchmark_kvns.sh
-
-benchmark-sharded: ## Run sharded benchmark
-	BENCH_SHARDED_MODE=1 ./scripts/benchmark_kvns.sh
-
-benchmark-compare: ## Run benchmark comparison (kvns vs redis)
-	BENCH_COMPARE_BOTH=1 ./scripts/benchmark_kvns.sh
 
 podman-build: ## Build container image
 	$(PODMAN) build -f Dockerfile -t $(IMAGE) .
