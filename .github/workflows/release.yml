@@ -27,7 +27,7 @@ jobs:
         run: cargo fmt -- --check
 
       - name: Clippy
-        run: cargo clippy --tests -- -D warnings
+        run: cargo clippy --all-targets -- -D warnings
 
       - name: Test
         run: cargo test
@@ -100,11 +100,12 @@ jobs:
           tar -xf zig.tar.xz
           mv "zig-linux-x86_64-${ZIG_VERSION}" zig
 
-      - name: Configure linker
+      - name: Configure linker and C toolchain
         run: |
           set -euo pipefail
           mkdir -p .ci/bin
           LINKER_SCRIPT=".ci/bin/zigcc-${{ matrix.target }}"
+          AR_SCRIPT=".ci/bin/zigar-${{ matrix.target }}"
           cat > "$LINKER_SCRIPT" <<'EOF'
           #!/usr/bin/env bash
           set -euo pipefail
@@ -120,10 +121,18 @@ jobs:
 
           "${GITHUB_WORKSPACE}/zig/zig" cc -target "${{ matrix.zig_target }}" "${args[@]}"
           EOF
-          chmod +x "$LINKER_SCRIPT"
+          cat > "$AR_SCRIPT" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          exec "${GITHUB_WORKSPACE}/zig/zig" ar "$@"
+          EOF
+          chmod +x "$LINKER_SCRIPT" "$AR_SCRIPT"
 
           TARGET_ENV=$(echo "${{ matrix.target }}" | tr '[:lower:]-' '[:upper:]_')
+          TARGET_CC_ENV=$(echo "${{ matrix.target }}" | tr '-' '_')
           echo "CARGO_TARGET_${TARGET_ENV}_LINKER=${GITHUB_WORKSPACE}/${LINKER_SCRIPT}" >> "$GITHUB_ENV"
+          echo "CC_${TARGET_CC_ENV}=${GITHUB_WORKSPACE}/${LINKER_SCRIPT}" >> "$GITHUB_ENV"
+          echo "AR_${TARGET_CC_ENV}=${GITHUB_WORKSPACE}/${AR_SCRIPT}" >> "$GITHUB_ENV"
 
       - name: Build release binary
         run: cargo build --release --target "${{ matrix.target }}"

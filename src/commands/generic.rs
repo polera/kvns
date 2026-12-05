@@ -18,9 +18,9 @@ pub(super) async fn cmd_del(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow
     if args.len() == 2 {
         let (ns, key) = parse_ns_key(&args[1]);
         let mut db = store.write_shard(&ns, &key);
-        let (removed, m) = db.delete_deferred(&ns, &key);
+        let (removed, m) = db.delete_any_deferred(&ns, &key);
         drop(db);
-        if removed.is_some() {
+        if removed {
             m.emit();
             return resp_int(1);
         }
@@ -32,8 +32,8 @@ pub(super) async fn cmd_del(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow
     for raw_key in &args[1..] {
         let (ns, key) = parse_ns_key(raw_key);
         let db = &mut guards[store.shard_index(&ns, &key)];
-        let (removed, m) = db.delete_deferred(&ns, &key);
-        if removed.is_some() {
+        let (removed, m) = db.delete_any_deferred(&ns, &key);
+        if removed {
             count += 1;
             metrics.push(m);
         }
@@ -58,9 +58,17 @@ pub(super) async fn cmd_exists(args: &[Vec<u8>], store: &Store) -> std::borrow::
                 .get::<str>(ns.as_ref())
                 .and_then(|m| m.get::<str>(key.as_ref()))
             {
-                None => (0i64, false),
                 Some(entry) if entry.is_expired() => (0i64, true),
                 Some(_) => (1i64, false),
+                None => match db
+                    .cold_entries
+                    .get::<str>(ns.as_ref())
+                    .and_then(|m| m.get::<str>(key.as_ref()))
+                {
+                    Some(meta) if meta.is_expired() => (0i64, true),
+                    Some(_) => (1i64, false),
+                    None => (0i64, false),
+                },
             }
         };
         if expired {
@@ -80,11 +88,21 @@ pub(super) async fn cmd_exists(args: &[Vec<u8>], store: &Store) -> std::borrow::
                 .get::<str>(ns.as_ref())
                 .and_then(|m| m.get::<str>(key.as_ref()))
             {
-                None => {}
                 Some(entry) if entry.is_expired() => {
                     expired_keys.push((ns.as_ref().to_owned(), key.as_ref().to_owned()))
                 }
                 Some(_) => count += 1,
+                None => match db
+                    .cold_entries
+                    .get::<str>(ns.as_ref())
+                    .and_then(|m| m.get::<str>(key.as_ref()))
+                {
+                    Some(meta) if meta.is_expired() => {
+                        expired_keys.push((ns.as_ref().to_owned(), key.as_ref().to_owned()))
+                    }
+                    Some(_) => count += 1,
+                    None => {}
+                },
             }
         }
         (count, expired_keys)
@@ -105,7 +123,6 @@ pub(super) async fn cmd_type(args: &[Vec<u8>], store: &Store) -> std::borrow::Co
             .get::<str>(ns.as_ref())
             .and_then(|m| m.get::<str>(key.as_ref()))
         {
-            None => (std::borrow::Cow::Borrowed(b"+none\r\n" as &[u8]), false),
             Some(entry) if entry.is_expired() => {
                 (std::borrow::Cow::Borrowed(b"+none\r\n" as &[u8]), true)
             }
@@ -113,6 +130,20 @@ pub(super) async fn cmd_type(args: &[Vec<u8>], store: &Store) -> std::borrow::Co
                 std::borrow::Cow::Owned(format!("+{}\r\n", entry.value.type_name()).into_bytes()),
                 false,
             ),
+            None => match db
+                .cold_entries
+                .get::<str>(ns.as_ref())
+                .and_then(|m| m.get::<str>(key.as_ref()))
+            {
+                Some(meta) if meta.is_expired() => {
+                    (std::borrow::Cow::Borrowed(b"+none\r\n" as &[u8]), true)
+                }
+                Some(meta) => (
+                    std::borrow::Cow::Owned(format!("+{}\r\n", meta.type_name).into_bytes()),
+                    false,
+                ),
+                None => (std::borrow::Cow::Borrowed(b"+none\r\n" as &[u8]), false),
+            },
         }
     };
     if expired {
@@ -133,9 +164,17 @@ pub(super) async fn cmd_ttl(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow
             .get::<str>(ns.as_ref())
             .and_then(|m| m.get::<str>(key.as_ref()))
         {
-            None => (resp_int(-2), false),
             Some(entry) if entry.is_expired() => (resp_int(-2), true),
             Some(entry) => (resp_int(entry.time_to_expiry_secs()), false),
+            None => match db
+                .cold_entries
+                .get::<str>(ns.as_ref())
+                .and_then(|m| m.get::<str>(key.as_ref()))
+            {
+                Some(meta) if meta.is_expired() => (resp_int(-2), true),
+                Some(meta) => (resp_int(meta.time_to_expiry_secs()), false),
+                None => (resp_int(-2), false),
+            },
         }
     };
     if expired {
@@ -156,9 +195,17 @@ pub(super) async fn cmd_pttl(args: &[Vec<u8>], store: &Store) -> std::borrow::Co
             .get::<str>(ns.as_ref())
             .and_then(|m| m.get::<str>(key.as_ref()))
         {
-            None => (resp_int(-2), false),
             Some(entry) if entry.is_expired() => (resp_int(-2), true),
             Some(entry) => (resp_int(entry.time_to_expiry_ms()), false),
+            None => match db
+                .cold_entries
+                .get::<str>(ns.as_ref())
+                .and_then(|m| m.get::<str>(key.as_ref()))
+            {
+                Some(meta) if meta.is_expired() => (resp_int(-2), true),
+                Some(meta) => (resp_int(meta.time_to_expiry_ms()), false),
+                None => (resp_int(-2), false),
+            },
         }
     };
     if expired {
@@ -233,6 +280,7 @@ async fn apply_expiry_update(
     {
         entry.expiry = Some(new_expiry);
         db.touch_key_version(ns, key);
+        db.persist_entry_if_configured(ns, key);
         drop(db);
         schedule_expiry(store, ns, key, new_expiry);
         return resp_int(1);
@@ -374,6 +422,7 @@ pub(super) async fn cmd_persist(
     };
     if updated {
         db.touch_key_version(&ns, &key);
+        db.persist_entry_if_configured(&ns, &key);
         resp_int(1)
     } else {
         resp_int(0)
@@ -390,37 +439,43 @@ pub(super) async fn cmd_expiretime(
     let (ns, key) = parse_ns_key(&args[1]);
     let (resp, expired) = {
         let db = store.read_shard(&ns, &key);
-        match db
+        let found = match db
             .entries
             .get::<str>(ns.as_ref())
             .and_then(|m| m.get::<str>(key.as_ref()))
         {
+            Some(entry) => Some((entry.is_expired(), entry.expiry)),
+            None => db
+                .cold_entries
+                .get::<str>(ns.as_ref())
+                .and_then(|m| m.get::<str>(key.as_ref()))
+                .map(|meta| (meta.is_expired(), meta.expiry)),
+        };
+        match found {
             None => (resp_int(-2), false),
-            Some(entry) if entry.is_expired() => (resp_int(-2), true),
-            Some(entry) => match entry.expiry {
-                None => (resp_int(-1), false),
-                Some(deadline) => {
-                    let now_instant = Instant::now();
-                    let now_sys = SystemTime::now();
-                    let unix_secs = if deadline > now_instant {
-                        let remaining = deadline - now_instant;
-                        now_sys
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs()
-                            .saturating_add(remaining.as_secs())
-                    } else {
-                        now_sys
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs()
-                    };
-                    (
-                        resp_int(i64::try_from(unix_secs).unwrap_or(i64::MAX)),
-                        false,
-                    )
-                }
-            },
+            Some((true, _)) => (resp_int(-2), true),
+            Some((false, None)) => (resp_int(-1), false),
+            Some((false, Some(deadline))) => {
+                let now_instant = Instant::now();
+                let now_sys = SystemTime::now();
+                let unix_secs = if deadline > now_instant {
+                    let remaining = deadline - now_instant;
+                    now_sys
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs()
+                        .saturating_add(remaining.as_secs())
+                } else {
+                    now_sys
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs()
+                };
+                (
+                    resp_int(i64::try_from(unix_secs).unwrap_or(i64::MAX)),
+                    false,
+                )
+            }
         }
     };
     if expired {
@@ -439,34 +494,40 @@ pub(super) async fn cmd_pexpiretime(
     let (ns, key) = parse_ns_key(&args[1]);
     let (resp, expired) = {
         let db = store.read_shard(&ns, &key);
-        match db
+        let found = match db
             .entries
             .get::<str>(ns.as_ref())
             .and_then(|m| m.get::<str>(key.as_ref()))
         {
+            Some(entry) => Some((entry.is_expired(), entry.expiry)),
+            None => db
+                .cold_entries
+                .get::<str>(ns.as_ref())
+                .and_then(|m| m.get::<str>(key.as_ref()))
+                .map(|meta| (meta.is_expired(), meta.expiry)),
+        };
+        match found {
             None => (resp_int(-2), false),
-            Some(entry) if entry.is_expired() => (resp_int(-2), true),
-            Some(entry) => match entry.expiry {
-                None => (resp_int(-1), false),
-                Some(deadline) => {
-                    let now_instant = Instant::now();
-                    let now_sys = SystemTime::now();
-                    let unix_ms = if deadline > now_instant {
-                        let remaining = deadline - now_instant;
-                        (now_sys
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis() as u64)
-                            .saturating_add(remaining.as_millis() as u64)
-                    } else {
-                        now_sys
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis() as u64
-                    };
-                    (resp_int(i64::try_from(unix_ms).unwrap_or(i64::MAX)), false)
-                }
-            },
+            Some((true, _)) => (resp_int(-2), true),
+            Some((false, None)) => (resp_int(-1), false),
+            Some((false, Some(deadline))) => {
+                let now_instant = Instant::now();
+                let now_sys = SystemTime::now();
+                let unix_ms = if deadline > now_instant {
+                    let remaining = deadline - now_instant;
+                    (now_sys
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64)
+                        .saturating_add(remaining.as_millis() as u64)
+                } else {
+                    now_sys
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64
+                };
+                (resp_int(i64::try_from(unix_ms).unwrap_or(i64::MAX)), false)
+            }
         }
     };
     if expired {
@@ -582,7 +643,11 @@ pub(super) async fn cmd_renamenx(
     resp_int(1)
 }
 
-pub(super) async fn cmd_scan(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static, [u8]> {
+pub(super) async fn cmd_scan(
+    args: &[Vec<u8>],
+    store: &Store,
+    pinned_ns: Option<&str>,
+) -> std::borrow::Cow<'static, [u8]> {
     if args.len() < 2 {
         return wrong_args(&args[0]);
     }
@@ -623,6 +688,11 @@ pub(super) async fn cmd_scan(args: &[Vec<u8>], store: &Store) -> std::borrow::Co
 
     for db in &guards {
         for (ns, ns_map) in &db.entries {
+            if let Some(target) = pinned_ns
+                && ns != target
+            {
+                continue;
+            }
             for (key, entry) in ns_map {
                 if entry.is_expired() {
                     continue;
@@ -632,7 +702,39 @@ pub(super) async fn cmd_scan(args: &[Vec<u8>], store: &Store) -> std::borrow::Co
                 {
                     continue;
                 }
-                let display: &[u8] = if ns == "default" {
+                let display: &[u8] = if pinned_ns.is_some() || ns == "default" {
+                    key.as_bytes()
+                } else {
+                    scratch.clear();
+                    scratch.extend_from_slice(ns.as_bytes());
+                    scratch.push(b'/');
+                    scratch.extend_from_slice(key.as_bytes());
+                    &scratch
+                };
+                if let Some(pat) = pattern
+                    && !glob_match(pat, display)
+                {
+                    continue;
+                }
+                all_keys.push(display.to_vec());
+            }
+        }
+        for (ns, ns_map) in &db.cold_entries {
+            if let Some(target) = pinned_ns
+                && ns != target
+            {
+                continue;
+            }
+            for (key, meta) in ns_map {
+                if meta.is_expired() {
+                    continue;
+                }
+                if let Some(tf) = type_filter
+                    && !meta.type_name.as_bytes().eq_ignore_ascii_case(tf)
+                {
+                    continue;
+                }
+                let display: &[u8] = if pinned_ns.is_some() || ns == "default" {
                     key.as_bytes()
                 } else {
                     scratch.clear();
@@ -669,7 +771,11 @@ pub(super) async fn cmd_scan(args: &[Vec<u8>], store: &Store) -> std::borrow::Co
     out.into()
 }
 
-pub(crate) async fn cmd_keys(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static, [u8]> {
+pub(crate) async fn cmd_keys(
+    args: &[Vec<u8>],
+    store: &Store,
+    pinned_ns: Option<&str>,
+) -> std::borrow::Cow<'static, [u8]> {
     if args.len() != 2 {
         return wrong_args(&args[0]);
     }
@@ -680,11 +786,40 @@ pub(crate) async fn cmd_keys(args: &[Vec<u8>], store: &Store) -> std::borrow::Co
     let mut scratch: Vec<u8> = Vec::new();
     for db in &guards {
         for (ns, ns_map) in &db.entries {
+            if let Some(target) = pinned_ns
+                && ns != target
+            {
+                continue;
+            }
             for (key, entry) in ns_map {
                 if entry.is_expired() {
                     continue;
                 }
-                let display: &[u8] = if ns == "default" {
+                let display: &[u8] = if pinned_ns.is_some() || ns == "default" {
+                    key.as_bytes()
+                } else {
+                    scratch.clear();
+                    scratch.extend_from_slice(ns.as_bytes());
+                    scratch.push(b'/');
+                    scratch.extend_from_slice(key.as_bytes());
+                    &scratch
+                };
+                if glob_match(pattern, display) {
+                    matched.push(display.to_vec());
+                }
+            }
+        }
+        for (ns, ns_map) in &db.cold_entries {
+            if let Some(target) = pinned_ns
+                && ns != target
+            {
+                continue;
+            }
+            for (key, meta) in ns_map {
+                if meta.is_expired() {
+                    continue;
+                }
+                let display: &[u8] = if pinned_ns.is_some() || ns == "default" {
                     key.as_bytes()
                 } else {
                     scratch.clear();
@@ -849,6 +984,7 @@ pub(super) async fn cmd_object(args: &[Vec<u8>], store: &Store) -> std::borrow::
                             Value::Hash(_) => "listpack",
                             Value::Set(_) => "listpack",
                             Value::ZSet(_) => "listpack",
+                            Value::Stream(_) => "stream",
                         };
                         (resp_bulk(enc.as_bytes()), false)
                     }

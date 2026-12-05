@@ -7,11 +7,11 @@ use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use tokio_uring::net::TcpStream;
 use tracing::debug;
 
-use crate::commands::{ConnState, dispatch as dispatch_classic, encode_pubsub_message};
+use crate::commands::{ConnState, dispatch, encode_pubsub_message};
 use crate::pubsub::PubSubHub;
 use crate::resp::{ArgBuf, parse_resp_sync};
-use crate::server::{Backend, ServerLimits};
-use crate::sharded::dispatch as dispatch_sharded_sync;
+use crate::server::ServerLimits;
+use crate::store::Store;
 
 static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -19,7 +19,7 @@ const READ_BUF_CAP: usize = 64 * 1024;
 const WRITE_BUF_CAP: usize = 64 * 1024;
 const REPLY_CHANNEL_CAP: usize = 64;
 
-pub(crate) fn make_listener(addr: &str) -> std::io::Result<tokio_uring::net::TcpListener> {
+pub fn make_listener(addr: &str) -> std::io::Result<tokio_uring::net::TcpListener> {
     let addr: std::net::SocketAddr = addr
         .parse()
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
@@ -38,6 +38,22 @@ pub(crate) fn make_listener(addr: &str) -> std::io::Result<tokio_uring::net::Tcp
     Ok(tokio_uring::net::TcpListener::from_std(std_listener))
 }
 
+struct ActiveConnectionGuard;
+
+impl ActiveConnectionGuard {
+    fn new() -> Self {
+        metrics::counter!("kvns_connections_accepted_total").increment(1);
+        metrics::gauge!("kvns_connections_active").increment(1.0);
+        Self
+    }
+}
+
+impl Drop for ActiveConnectionGuard {
+    fn drop(&mut self) {
+        metrics::gauge!("kvns_connections_active").decrement(1.0);
+    }
+}
+
 async fn write_buf_with_timeout(
     stream: &TcpStream,
     buf: Vec<u8>,
@@ -46,24 +62,45 @@ async fn write_buf_with_timeout(
     match timeout {
         Some(dur) => match tokio::time::timeout(dur, stream.write_all(buf)).await {
             Ok((Ok(()), buf)) => Some(buf),
-            _ => None,
+            Ok((Err(_), _)) => {
+                metrics::counter!("kvns_connection_errors_total", "reason" => "write_error")
+                    .increment(1);
+                None
+            }
+            Err(_) => {
+                metrics::counter!("kvns_connection_errors_total", "reason" => "write_timeout")
+                    .increment(1);
+                None
+            }
         },
         None => {
             let (res, buf) = stream.write_all(buf).await;
-            res.ok().map(|()| buf)
+            match res {
+                Ok(()) => Some(buf),
+                Err(_) => {
+                    metrics::counter!("kvns_connection_errors_total", "reason" => "write_error")
+                        .increment(1);
+                    None
+                }
+            }
         }
     }
 }
 
-pub(crate) async fn handle_connection(
+pub async fn handle_connection(
     stream: TcpStream,
-    backend: Backend,
+    store: Store,
     limits: ServerLimits,
     _permit: OwnedSemaphorePermit,
     hub: PubSubHub,
 ) {
+    let _conn_guard = ActiveConnectionGuard::new();
     let client_id = NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
-    let mut conn = ConnState::with_debug(client_id, limits.enable_debug);
+    let mut conn = ConnState::with_config(
+        client_id,
+        limits.enable_debug,
+        std::sync::Arc::clone(&limits.auth),
+    );
     let stream = Rc::new(stream);
     let mut reply_tx: Option<mpsc::Sender<Vec<u8>>> = None;
 
@@ -88,14 +125,7 @@ pub(crate) async fn handle_connection(
                     if args.is_empty() {
                         continue;
                     }
-                    let (response, quit) = match &backend {
-                        Backend::Classic(store) => {
-                            dispatch_classic(args.as_slice(), store, &mut conn, &hub).await
-                        }
-                        Backend::Sharded(store) => {
-                            dispatch_sharded_sync(args.as_mut_slice(), store)
-                        }
-                    };
+                    let (response, quit) = dispatch(args.as_slice(), &store, &mut conn, &hub).await;
 
                     if reply_tx.is_none()
                         && let Some(mut rx) = conn.pubsub_rx_slot.take()
@@ -166,6 +196,8 @@ pub(crate) async fn handle_connection(
                 }
                 Ok(None) => break,
                 Err(e) => {
+                    metrics::counter!("kvns_connection_errors_total", "reason" => "parse_error")
+                        .increment(1);
                     debug!(error = %e, "parse error, closing connection");
                     break 'conn;
                 }
@@ -181,6 +213,8 @@ pub(crate) async fn handle_connection(
         }
 
         if accum.len().saturating_sub(head) > max_accum_bytes {
+            metrics::counter!("kvns_connection_errors_total", "reason" => "buffer_limit")
+                .increment(1);
             debug!("connection accumulation buffer limit exceeded, closing connection");
             break;
         }
@@ -204,10 +238,14 @@ pub(crate) async fn handle_connection(
                 Ok((Ok(0), _)) => break,
                 Ok((Ok(_), buf)) => accum = buf,
                 Ok((Err(e), _)) => {
+                    metrics::counter!("kvns_connection_errors_total", "reason" => "read_error")
+                        .increment(1);
                     debug!(error = %e, "read error, closing connection");
                     break;
                 }
                 Err(_) => {
+                    metrics::counter!("kvns_connection_errors_total", "reason" => "idle_timeout")
+                        .increment(1);
                     debug!("connection idle timeout reached, closing connection");
                     break;
                 }
@@ -219,6 +257,8 @@ pub(crate) async fn handle_connection(
                 Ok(0) => break,
                 Ok(_) => {}
                 Err(e) => {
+                    metrics::counter!("kvns_connection_errors_total", "reason" => "read_error")
+                        .increment(1);
                     debug!(error = %e, "read error, closing connection");
                     break;
                 }

@@ -1,9 +1,12 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io;
 use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
+
+use crate::cold::ColdStore;
 
 const MAX_EXPIRY_UNIX_MS: u128 = i64::MAX as u128;
 
@@ -35,11 +38,9 @@ pub(crate) fn checked_deadline_from_unix(duration_since_epoch: Duration) -> Opti
 
 /// A sorted set with O(1) member lookup and O(log n) rank queries.
 #[derive(Clone, Default)]
-pub(crate) struct ZSetData {
-    /// Entries sorted by (score ASC, member ASC).
-    pub sorted: Vec<ZEntry>,
-    /// Member → score index for O(1) lookups.
-    pub index: HashMap<Vec<u8>, f64>,
+pub struct ZSetData {
+    pub(crate) sorted: Vec<ZEntry>,
+    pub(crate) index: HashMap<Vec<u8>, f64>,
 }
 
 impl ZSetData {
@@ -66,14 +67,53 @@ pub(crate) struct ZEntry {
     pub member: Vec<u8>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct StreamId {
+    pub ms: u64,
+    pub seq: u64,
+}
+
+impl StreamId {
+    pub(crate) fn format_bytes(self) -> Vec<u8> {
+        format!("{}-{}", self.ms, self.seq).into_bytes()
+    }
+}
+
 #[derive(Clone)]
-pub(crate) enum Value {
+pub struct StreamEntry {
+    pub id: StreamId,
+    pub fields: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+#[derive(Clone)]
+pub struct StreamPendingEntry {
+    pub consumer: Vec<u8>,
+    pub delivered_at_ms: u64,
+    pub delivery_count: u64,
+}
+
+#[derive(Clone, Default)]
+pub struct StreamConsumerGroup {
+    pub last_delivered_id: StreamId,
+    pub pending: std::collections::BTreeMap<StreamId, StreamPendingEntry>,
+}
+
+#[derive(Clone, Default)]
+pub struct StreamData {
+    pub entries: Vec<StreamEntry>,
+    pub last_id: StreamId,
+    pub groups: HashMap<Vec<u8>, StreamConsumerGroup>,
+}
+
+#[derive(Clone)]
+pub enum Value {
     String(Vec<u8>),
     List(VecDeque<Vec<u8>>),
     Hash(HashMap<Vec<u8>, Vec<u8>>),
     Set(HashSet<Vec<u8>>),
     /// Dual-structure: sorted vec + member→score index.
     ZSet(ZSetData),
+    Stream(StreamData),
 }
 
 impl Value {
@@ -91,6 +131,17 @@ impl Value {
                 .iter()
                 .map(|e| 8 + e.member.len())
                 .sum::<usize>(),
+            Value::Stream(data) => data
+                .entries
+                .iter()
+                .map(|e| {
+                    16 + e
+                        .fields
+                        .iter()
+                        .map(|(k, v)| k.len() + v.len())
+                        .sum::<usize>()
+                })
+                .sum(),
         }
     }
 
@@ -150,6 +201,20 @@ impl Value {
         }
     }
 
+    pub(crate) fn as_stream(&self) -> Option<&StreamData> {
+        match self {
+            Value::Stream(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_stream_mut(&mut self) -> Option<&mut StreamData> {
+        match self {
+            Value::Stream(s) => Some(s),
+            _ => None,
+        }
+    }
+
     pub(crate) fn type_name(&self) -> &'static str {
         match self {
             Value::String(_) => "string",
@@ -157,6 +222,7 @@ impl Value {
             Value::Hash(_) => "hash",
             Value::Set(_) => "set",
             Value::ZSet(_) => "zset",
+            Value::Stream(_) => "stream",
         }
     }
 }
@@ -174,7 +240,7 @@ impl Value {
 /// Both variants deref to `&Value`, so read-side code is variant-agnostic.
 /// Mutation goes through [`ValueCell::as_mut`], which performs `Arc::make_mut`
 /// in the `Shared` case to preserve copy-on-write semantics.
-pub(crate) enum ValueCell {
+pub enum ValueCell {
     Inline(Value),
     Shared(Arc<Value>),
 }
@@ -186,7 +252,7 @@ static SHARED_VALUES: AtomicBool = AtomicBool::new(true);
 
 /// Toggle the variant picked by [`ValueCell::new`].  Call once at startup
 /// after parsing config; later changes affect only subsequent constructions.
-pub(crate) fn set_shared_values(enabled: bool) {
+pub fn set_shared_values(enabled: bool) {
     SHARED_VALUES.store(enabled, Ordering::Relaxed);
 }
 
@@ -196,7 +262,7 @@ pub(crate) fn shared_values_enabled() -> bool {
 
 impl ValueCell {
     /// Construct based on the process-wide sharing flag.
-    pub(crate) fn new(value: Value) -> Self {
+    pub fn new(value: Value) -> Self {
         if shared_values_enabled() {
             Self::Shared(Arc::new(value))
         } else {
@@ -236,12 +302,10 @@ impl Clone for ValueCell {
     }
 }
 
-pub(crate) struct Entry {
-    pub(crate) value: ValueCell,
-    /// Hit counter for LFU/MFU eviction.  Stored as an atomic so read commands
-    /// can increment it while holding only a read lock on the store.
-    pub(crate) hits: AtomicU64,
-    pub(crate) expiry: Option<Instant>,
+pub struct Entry {
+    pub value: ValueCell,
+    pub hits: AtomicU64,
+    pub expiry: Option<Instant>,
 }
 
 impl Clone for Entry {
@@ -255,7 +319,7 @@ impl Clone for Entry {
 }
 
 impl Entry {
-    pub(crate) fn new(value: Vec<u8>, ttl: Option<Duration>) -> Self {
+    pub fn new(value: Vec<u8>, ttl: Option<Duration>) -> Self {
         Self::with_expiry(value, ttl.and_then(|d| Instant::now().checked_add(d)))
     }
 
@@ -311,6 +375,53 @@ impl Entry {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct ColdMeta {
+    pub(crate) expiry: Option<Instant>,
+    pub(crate) type_name: &'static str,
+}
+
+impl ColdMeta {
+    pub(crate) fn from_entry(entry: &Entry) -> Self {
+        Self {
+            expiry: entry.expiry,
+            type_name: entry.value.type_name(),
+        }
+    }
+
+    pub(crate) fn is_expired(&self) -> bool {
+        self.expiry.is_some_and(|e| Instant::now() >= e)
+    }
+
+    pub(crate) fn time_to_expiry_secs(&self) -> i64 {
+        match self.expiry {
+            None => -1,
+            Some(e) => {
+                let now = Instant::now();
+                if e <= now {
+                    0
+                } else {
+                    (e - now).as_secs() as i64
+                }
+            }
+        }
+    }
+
+    pub(crate) fn time_to_expiry_ms(&self) -> i64 {
+        match self.expiry {
+            None => -1,
+            Some(e) => {
+                let now = Instant::now();
+                if e <= now {
+                    0
+                } else {
+                    (e - now).as_millis() as i64
+                }
+            }
+        }
+    }
+}
+
 const MAX_METRIC_NAMESPACES: usize = 1024;
 const OVERFLOW_METRIC_NAMESPACE: &str = "_other";
 
@@ -324,6 +435,7 @@ pub(crate) struct WatchStamp {
 struct NsCounters {
     keys: AtomicUsize,
     bytes: AtomicUsize,
+    cold_keys: AtomicUsize,
 }
 
 impl NsCounters {
@@ -331,7 +443,16 @@ impl NsCounters {
         Self {
             keys: AtomicUsize::new(0),
             bytes: AtomicUsize::new(0),
+            cold_keys: AtomicUsize::new(0),
         }
+    }
+}
+
+fn record_wal_op(op: &'static str, start: Instant, ok: bool) {
+    metrics::histogram!("kvns_wal_operation_duration_seconds", "op" => op)
+        .record(start.elapsed().as_secs_f64());
+    if !ok {
+        metrics::counter!("kvns_wal_errors_total", "op" => op).increment(1);
     }
 }
 
@@ -371,7 +492,9 @@ fn atomic_adjust_signed(counter: &AtomicUsize, delta: isize) -> usize {
 pub(crate) struct GlobalAccounting {
     pub(crate) memory_limit: usize,
     used_bytes: AtomicUsize,
+    cold_keys: AtomicUsize,
     namespaces: RwLock<HashMap<String, NsCounters>>,
+    namespace_limits: RwLock<HashMap<String, usize>>,
 }
 
 impl GlobalAccounting {
@@ -381,12 +504,104 @@ impl GlobalAccounting {
         Self {
             memory_limit,
             used_bytes: AtomicUsize::new(0),
+            cold_keys: AtomicUsize::new(0),
             namespaces: RwLock::new(HashMap::new()),
+            namespace_limits: RwLock::new(HashMap::new()),
         }
+    }
+
+    pub(crate) fn set_namespace_limits(&self, limits: HashMap<String, usize>) {
+        let mut ns_map = self.namespaces.write();
+        let mut limit_map = self.namespace_limits.write();
+        limit_map.clear();
+        for (ns, limit) in limits {
+            ns_map.entry(ns.clone()).or_insert_with(NsCounters::new);
+            metrics::gauge!("kvns_namespace_memory_limit_bytes", "namespace" => ns.clone())
+                .set(limit as f64);
+            limit_map.insert(ns, limit);
+        }
+    }
+
+    pub(crate) fn namespace_used_bytes(&self, namespace: &str) -> usize {
+        self.namespaces
+            .read()
+            .get(namespace)
+            .map(|c| c.bytes.load(Ordering::Relaxed))
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn overflow_bytes(
+        &self,
+        namespace: &str,
+        net_delta: usize,
+        threshold: Option<f64>,
+    ) -> usize {
+        let global_target = match threshold {
+            Some(t) => (self.memory_limit as f64 * t) as usize,
+            None => self.memory_limit,
+        };
+        let global_overflow = self
+            .used_bytes()
+            .saturating_add(net_delta)
+            .saturating_sub(global_target);
+        let ns_overflow = self
+            .namespace_limits
+            .read()
+            .get(namespace)
+            .copied()
+            .map(|ns_limit| {
+                let ns_target = match threshold {
+                    Some(t) => (ns_limit as f64 * t) as usize,
+                    None => ns_limit,
+                };
+                self.namespace_used_bytes(namespace)
+                    .saturating_add(net_delta)
+                    .saturating_sub(ns_target)
+            })
+            .unwrap_or(0);
+        global_overflow.max(ns_overflow)
     }
 
     pub(crate) fn used_bytes(&self) -> usize {
         self.used_bytes.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn cold_keys(&self) -> usize {
+        self.cold_keys.load(Ordering::Relaxed)
+    }
+
+    fn adjust_cold_keys(&self, namespace: &str, delta: isize) -> usize {
+        let global_next = atomic_adjust_signed(&self.cold_keys, delta);
+        let (metric_ns, ns_cold) = {
+            let map = self.namespaces.read();
+            if let Some(counters) = map.get(namespace) {
+                (
+                    namespace.to_owned(),
+                    atomic_adjust_signed(&counters.cold_keys, delta),
+                )
+            } else {
+                drop(map);
+                let mut map = self.namespaces.write();
+                let target_ns = if map.contains_key(namespace) || map.len() < MAX_METRIC_NAMESPACES
+                {
+                    namespace.to_owned()
+                } else {
+                    OVERFLOW_METRIC_NAMESPACE.to_owned()
+                };
+                let counters = map.entry(target_ns.clone()).or_insert_with(NsCounters::new);
+                (target_ns, atomic_adjust_signed(&counters.cold_keys, delta))
+            }
+        };
+        metrics::gauge!("kvns_cold_keys_total", "namespace" => metric_ns).set(ns_cold as f64);
+        global_next
+    }
+
+    pub(crate) fn inc_cold_keys(&self, namespace: &str) -> usize {
+        self.adjust_cold_keys(namespace, 1)
+    }
+
+    pub(crate) fn dec_cold_keys(&self, namespace: &str) -> usize {
+        self.adjust_cold_keys(namespace, -1)
     }
 
     pub(crate) fn metric_namespace(&self, namespace: &str) -> String {
@@ -474,17 +689,20 @@ impl GlobalAccounting {
 
     pub(crate) fn reset_all(&self) {
         self.used_bytes.store(0, Ordering::Relaxed);
+        self.cold_keys.store(0, Ordering::Relaxed);
         let ns_names: Vec<String> = {
             let map = self.namespaces.read();
             for counters in map.values() {
                 counters.keys.store(0, Ordering::Relaxed);
                 counters.bytes.store(0, Ordering::Relaxed);
+                counters.cold_keys.store(0, Ordering::Relaxed);
             }
             map.keys().cloned().collect()
         };
         for ns in ns_names {
             metrics::gauge!("kvns_keys_total", "namespace" => ns.clone()).set(0.0);
-            metrics::gauge!("kvns_memory_used_bytes", "namespace" => ns).set(0.0);
+            metrics::gauge!("kvns_memory_used_bytes", "namespace" => ns.clone()).set(0.0);
+            metrics::gauge!("kvns_cold_keys_total", "namespace" => ns).set(0.0);
         }
         metrics::gauge!("kvns_memory_used_bytes_total").set(0.0);
     }
@@ -507,10 +725,10 @@ impl StoreMetrics {
     }
 }
 
-pub(crate) struct Db {
-    pub(crate) entries: HashMap<String, HashMap<String, Entry>>,
+pub struct Db {
+    pub entries: HashMap<String, HashMap<String, Entry>>,
+    pub(crate) cold_entries: HashMap<String, HashMap<String, ColdMeta>>,
     pub(crate) used_bytes: usize,
-    pub(crate) memory_limit: usize,
     pub(crate) namespace_bytes: HashMap<String, usize>,
     pub(crate) eviction_threshold: f64,
     pub(crate) eviction_policy: EvictionPolicy,
@@ -521,6 +739,8 @@ pub(crate) struct Db {
     pub(crate) flush_version: u64,
     pub(crate) key_versions: HashMap<String, HashMap<String, u64>>,
     global: Arc<GlobalAccounting>,
+    cold_store: Option<Arc<ColdStore>>,
+    replication: Option<Arc<crate::replication::ReplicationState>>,
 }
 
 impl Db {
@@ -529,11 +749,10 @@ impl Db {
     }
 
     pub(crate) fn with_global(global: Arc<GlobalAccounting>) -> Self {
-        let memory_limit = global.memory_limit;
         Self {
             entries: HashMap::new(),
+            cold_entries: HashMap::new(),
             used_bytes: 0,
-            memory_limit,
             namespace_bytes: HashMap::new(),
             eviction_threshold: 1.0,
             eviction_policy: EvictionPolicy::None,
@@ -544,11 +763,9 @@ impl Db {
             flush_version: 0,
             key_versions: HashMap::new(),
             global,
+            cold_store: None,
+            replication: None,
         }
-    }
-
-    pub(crate) fn global_used_bytes(&self) -> usize {
-        self.global.used_bytes()
     }
 
     /// Remove the entry if it exists and is expired. No-op otherwise.
@@ -591,7 +808,10 @@ impl Db {
     pub(crate) fn tracks_hits(&self, namespace: &str) -> bool {
         matches!(
             self.policy_for_namespace(namespace),
-            EvictionPolicy::Lfu | EvictionPolicy::Mfu
+            EvictionPolicy::Lfu
+                | EvictionPolicy::Mfu
+                | EvictionPolicy::TierLfu
+                | EvictionPolicy::TierMfu
         )
     }
 
@@ -628,32 +848,37 @@ impl Db {
         ) {
             return false;
         }
-        let threshold_bytes = (self.memory_limit as f64 * self.eviction_threshold) as usize;
-        let would_use = self.global_used_bytes().saturating_add(net_delta);
-        if would_use <= self.memory_limit
-            && (self.eviction_threshold <= 0.0 || would_use <= threshold_bytes)
-        {
+        let hard_overflow = self.global.overflow_bytes(namespace, net_delta, None);
+        let threshold_opt = if self.eviction_threshold > 0.0 && self.eviction_threshold < 1.0 {
+            Some(self.eviction_threshold)
+        } else {
+            None
+        };
+        let threshold_overflow = threshold_opt
+            .map(|t| self.global.overflow_bytes(namespace, net_delta, Some(t)))
+            .unwrap_or(0);
+        if hard_overflow == 0 && threshold_overflow == 0 {
             return true;
         }
-        let target_limit = if would_use > self.memory_limit {
-            self.memory_limit
+        let active_threshold = if hard_overflow > 0 {
+            None
         } else {
-            threshold_bytes
+            threshold_opt
         };
 
         const EVICTION_SAMPLE_SIZE: usize = 32;
         const MAX_ROUNDS: usize = 20;
-        let mut total_count = 0u64;
+        let mut evicted_count = 0u64;
+        let mut demoted_count = 0u64;
         let mut rounds = 0;
         let mut candidates: Vec<(String, u64, usize)> = Vec::with_capacity(EVICTION_SAMPLE_SIZE);
-        while self.global_used_bytes().saturating_add(net_delta) > target_limit
-            && rounds < MAX_ROUNDS
-        {
-            let cur_would_use = self.global_used_bytes().saturating_add(net_delta);
-            if cur_would_use <= target_limit {
+        while rounds < MAX_ROUNDS {
+            let overflow = self
+                .global
+                .overflow_bytes(namespace, net_delta, active_threshold);
+            if overflow == 0 {
                 break;
             }
-            let overflow = cur_would_use - target_limit;
 
             let Some(ns_map) = self.entries.get(namespace) else {
                 break;
@@ -680,9 +905,11 @@ impl Db {
             }
 
             match policy {
-                EvictionPolicy::Lfu => candidates.sort_unstable_by_key(|(_, hits, _)| *hits),
-                EvictionPolicy::Mfu => {
-                    candidates.sort_unstable_by_key(|(_, hits, _)| Reverse(*hits))
+                EvictionPolicy::Lfu | EvictionPolicy::TierLfu => {
+                    candidates.sort_unstable_by_key(|(_, hits, _)| *hits);
+                }
+                EvictionPolicy::Mfu | EvictionPolicy::TierMfu => {
+                    candidates.sort_unstable_by_key(|(_, hits, _)| Reverse(*hits));
                 }
                 EvictionPolicy::None | EvictionPolicy::ExpireAfterRead => unreachable!(),
             }
@@ -692,41 +919,107 @@ impl Db {
                 if freed >= overflow {
                     break;
                 }
-                self.delete_deferred(namespace, &key);
-                freed = freed.saturating_add(size);
-                total_count += 1;
+                if policy.is_tiered() {
+                    if self.demote_to_cold_deferred(namespace, &key) {
+                        freed = freed.saturating_add(size);
+                        demoted_count += 1;
+                    }
+                } else {
+                    self.delete_deferred(namespace, &key);
+                    freed = freed.saturating_add(size);
+                    evicted_count += 1;
+                }
+            }
+            if freed == 0 {
+                break;
             }
             rounds += 1;
         }
 
-        if total_count > 0 {
-            tracing::debug!(namespace, rounds, total_count, "evicted keys");
+        if evicted_count > 0 || demoted_count > 0 {
             let m = self.global.snapshot_ns(namespace);
             let metric_ns = m.namespace.clone();
             m.emit();
-            metrics::counter!("kvns_evictions_total", "namespace" => metric_ns)
-                .increment(total_count);
+            if evicted_count > 0 {
+                tracing::debug!(namespace, rounds, evicted_count, "evicted keys");
+                metrics::counter!("kvns_evictions_total", "namespace" => metric_ns.clone())
+                    .increment(evicted_count);
+            }
+            if demoted_count > 0 {
+                tracing::debug!(
+                    namespace,
+                    rounds,
+                    demoted_count,
+                    "demoted keys to cold tier"
+                );
+                metrics::counter!("kvns_tier_demotions_total", "namespace" => metric_ns)
+                    .increment(demoted_count);
+            }
         }
 
-        self.global_used_bytes().saturating_add(net_delta) <= self.memory_limit
+        self.global.overflow_bytes(namespace, net_delta, None) == 0
+    }
+
+    fn demote_to_cold_deferred(&mut self, namespace: &str, key: &str) -> bool {
+        let Some(cold) = self.cold_store.as_ref() else {
+            return false;
+        };
+        let Some(entry) = self.entries.get(namespace).and_then(|ns| ns.get(key)) else {
+            return false;
+        };
+        let wal_start = Instant::now();
+        if let Err(e) = cold.put_entry(namespace, key, entry) {
+            record_wal_op("spill", wal_start, false);
+            tracing::warn!(error = %e, namespace, key, "failed to spill entry to cold store");
+            return false;
+        }
+        record_wal_op("spill", wal_start, true);
+        let Some(removed) = self
+            .entries
+            .get_mut(namespace)
+            .and_then(|ns| ns.remove(key))
+        else {
+            return false;
+        };
+        let size = Self::entry_size(namespace, key, removed.value.byte_len());
+        self.used_bytes = self.used_bytes.saturating_sub(size);
+        if let Some(nb) = self.namespace_bytes.get_mut(namespace) {
+            *nb = nb.saturating_sub(size);
+        }
+        if self.entries.get(namespace).is_some_and(|ns| ns.is_empty()) {
+            self.entries.remove(namespace);
+            self.namespace_bytes.remove(namespace);
+        }
+        let meta = ColdMeta::from_entry(&removed);
+        self.cold_entries
+            .entry(namespace.to_owned())
+            .or_default()
+            .insert(key.to_owned(), meta);
+        self.global.inc_cold_keys(namespace);
+        self.global.adjust(namespace, size, 0, 0);
+        true
     }
 
     pub(crate) fn should_trigger_eviction(&self, namespace: &str, net_delta: usize) -> bool {
         if net_delta == 0 {
             return false;
         }
-        let would_use = self.global_used_bytes().saturating_add(net_delta);
-        if would_use > self.memory_limit {
+        if self.global.overflow_bytes(namespace, net_delta, None) > 0 {
             return true;
         }
         if matches!(
             self.policy_for_namespace(namespace),
-            EvictionPolicy::Lfu | EvictionPolicy::Mfu
+            EvictionPolicy::Lfu
+                | EvictionPolicy::Mfu
+                | EvictionPolicy::TierLfu
+                | EvictionPolicy::TierMfu
         ) && self.eviction_threshold > 0.0
             && self.eviction_threshold < 1.0
         {
-            let threshold_bytes = (self.memory_limit as f64 * self.eviction_threshold) as usize;
-            return would_use > threshold_bytes;
+            return self
+                .global
+                .overflow_bytes(namespace, net_delta, Some(self.eviction_threshold))
+                > 0;
         }
         false
     }
@@ -750,24 +1043,40 @@ impl Db {
         namespace.len() + key.len() + value_byte_len
     }
 
-    pub(crate) fn put_deferred(
+    fn put_deferred_inner(
         &mut self,
         namespace: &str,
         key: &str,
         entry: Entry,
+        write_wal: bool,
     ) -> StoreMetrics {
         if !self.ear_pending.is_empty() {
             self.ear_pending
                 .remove(&(namespace.to_owned(), key.to_owned()));
         }
 
+        let was_cold = self.remove_cold_meta(namespace, key).is_some();
         let new_size = Self::entry_size(namespace, key, entry.value.byte_len());
+
+        if write_wal && let Some(cold) = self.cold_store.as_ref() {
+            let wal_start = Instant::now();
+            match cold.put_entry(namespace, key, &entry) {
+                Ok(()) => record_wal_op("put", wal_start, true),
+                Err(e) => {
+                    record_wal_op("put", wal_start, false);
+                    tracing::warn!(error = %e, namespace, key, "failed to persist entry to wal");
+                }
+            }
+        }
+        if write_wal && let Some(repl) = self.replication.as_ref() {
+            repl.record_put(namespace, key, &entry);
+        }
 
         let ns_map = match self.entries.get_mut(namespace) {
             Some(m) => m,
             None => self.entries.entry(namespace.to_owned()).or_default(),
         };
-        let existed = ns_map.contains_key(key);
+        let existed = was_cold || ns_map.contains_key(key);
         let old_size = ns_map
             .get(key)
             .map(|e| Self::entry_size(namespace, key, e.value.byte_len()))
@@ -807,6 +1116,68 @@ impl Db {
 
         let key_delta = if existed { 0 } else { 1 };
         self.global.adjust(namespace, old_size, new_size, key_delta)
+    }
+
+    pub(crate) fn put_deferred(
+        &mut self,
+        namespace: &str,
+        key: &str,
+        entry: Entry,
+    ) -> StoreMetrics {
+        self.put_deferred_inner(namespace, key, entry, true)
+    }
+
+    pub(crate) fn put_hot_no_wal(&mut self, namespace: &str, key: &str, entry: Entry) {
+        self.put_deferred_inner(namespace, key, entry, false).emit();
+    }
+
+    pub(crate) fn insert_cold_meta(&mut self, namespace: &str, key: &str, meta: ColdMeta) {
+        let existed = self
+            .cold_entries
+            .entry(namespace.to_owned())
+            .or_default()
+            .insert(key.to_owned(), meta)
+            .is_some();
+        if !existed {
+            self.global.inc_cold_keys(namespace);
+            self.global.adjust(namespace, 0, 0, 1).emit();
+        }
+    }
+
+    fn remove_cold_meta(&mut self, namespace: &str, key: &str) -> Option<ColdMeta> {
+        let removed = self
+            .cold_entries
+            .get_mut(namespace)
+            .and_then(|ns| ns.remove(key));
+        if removed.is_some() {
+            if self
+                .cold_entries
+                .get(namespace)
+                .is_some_and(|ns| ns.is_empty())
+            {
+                self.cold_entries.remove(namespace);
+            }
+            self.global.dec_cold_keys(namespace);
+        }
+        removed
+    }
+
+    pub(crate) fn persist_entry_if_configured(&self, namespace: &str, key: &str) {
+        if let Some(entry) = self.entries.get(namespace).and_then(|m| m.get(key)) {
+            if let Some(cold) = self.cold_store.as_ref() {
+                let wal_start = Instant::now();
+                match cold.put_entry(namespace, key, entry) {
+                    Ok(()) => record_wal_op("update", wal_start, true),
+                    Err(e) => {
+                        record_wal_op("update", wal_start, false);
+                        tracing::warn!(error = %e, namespace, key, "failed to persist entry update to wal");
+                    }
+                }
+            }
+            if let Some(repl) = self.replication.as_ref() {
+                repl.record_put(namespace, key, entry);
+            }
+        }
     }
 
     pub(crate) fn record_entry_mutation(
@@ -853,8 +1224,22 @@ impl Db {
             if let Some(m) = self.key_versions.get_mut(namespace) {
                 m.remove(key);
             }
+            if let Some(cold) = self.cold_store.as_ref() {
+                let wal_start = Instant::now();
+                match cold.remove_entry(namespace, key) {
+                    Ok(()) => record_wal_op("remove", wal_start, true),
+                    Err(e) => {
+                        record_wal_op("remove", wal_start, false);
+                        tracing::warn!(error = %e, namespace, key, "failed to remove entry from wal");
+                    }
+                }
+            }
+            if let Some(repl) = self.replication.as_ref() {
+                repl.record_delete(namespace, key);
+            }
         } else {
             self.touch_key_version(namespace, key);
+            self.persist_entry_if_configured(namespace, key);
         }
         self.global.adjust(namespace, old_size, new_size, key_delta)
     }
@@ -925,11 +1310,58 @@ impl Db {
                 self.entries.remove(namespace);
                 self.namespace_bytes.remove(namespace);
             }
+            if let Some(cold) = self.cold_store.as_ref() {
+                let wal_start = Instant::now();
+                match cold.remove_entry(namespace, key) {
+                    Ok(()) => record_wal_op("remove", wal_start, true),
+                    Err(err) => {
+                        record_wal_op("remove", wal_start, false);
+                        tracing::warn!(error = %err, namespace, key, "failed to remove entry from wal");
+                    }
+                }
+            }
+            if let Some(repl) = self.replication.as_ref() {
+                repl.record_delete(namespace, key);
+            }
             self.global.adjust(namespace, size, 0, -1)
         } else {
             self.global.snapshot_ns(namespace)
         };
         (removed, m)
+    }
+
+    pub(crate) fn delete_any_deferred(
+        &mut self,
+        namespace: &str,
+        key: &str,
+    ) -> (bool, StoreMetrics) {
+        let (removed, m) = self.delete_deferred(namespace, key);
+        if removed.is_some() {
+            return (true, m);
+        }
+        if self.remove_cold_meta(namespace, key).is_some() {
+            self.write_version += 1;
+            self.delete_version += 1;
+            if let Some(kv) = self.key_versions.get_mut(namespace) {
+                kv.remove(key);
+            }
+            if let Some(cold) = self.cold_store.as_ref() {
+                let wal_start = Instant::now();
+                match cold.remove_entry(namespace, key) {
+                    Ok(()) => record_wal_op("remove", wal_start, true),
+                    Err(err) => {
+                        record_wal_op("remove", wal_start, false);
+                        tracing::warn!(error = %err, namespace, key, "failed to remove cold entry from wal");
+                    }
+                }
+            }
+            if let Some(repl) = self.replication.as_ref() {
+                repl.record_delete(namespace, key);
+            }
+            let m = self.global.adjust(namespace, 0, 0, -1);
+            return (true, m);
+        }
+        (false, m)
     }
 
     pub(crate) fn delete(&mut self, namespace: &str, key: &str) -> Option<Entry> {
@@ -939,12 +1371,20 @@ impl Db {
     }
 
     pub(crate) fn total_keys(&self) -> usize {
-        self.entries
+        let hot: usize = self
+            .entries
             .values()
             .map(|ns| ns.values().filter(|e| !e.is_expired()).count())
-            .sum()
+            .sum();
+        let cold: usize = self
+            .cold_entries
+            .values()
+            .map(|ns| ns.values().filter(|e| !e.is_expired()).count())
+            .sum();
+        hot + cold
     }
 
+    #[cfg(test)]
     pub(crate) fn flush_all(&mut self) {
         self.clear_local();
         self.global.reset_all();
@@ -952,6 +1392,7 @@ impl Db {
 
     fn clear_local(&mut self) {
         self.entries.clear();
+        self.cold_entries.clear();
         self.used_bytes = 0;
         self.namespace_bytes.clear();
         self.ear_pending.clear();
@@ -961,19 +1402,28 @@ impl Db {
     }
 }
 
-pub(crate) struct StoreShards {
+pub struct StoreShards {
     shards: Box<[RwLock<Db>]>,
     hasher: RandomState,
     global: Arc<GlobalAccounting>,
     exec_gate: tokio::sync::RwLock<()>,
+    cold_store: Option<Arc<ColdStore>>,
+    key_waiters: parking_lot::Mutex<HashMap<(String, String), Arc<tokio::sync::Notify>>>,
+    scripts: RwLock<HashMap<String, Vec<u8>>>,
+    replication: Arc<crate::replication::ReplicationState>,
 }
 
 impl StoreShards {
-    pub(crate) fn new(memory_limit: usize, shard_count: usize) -> Self {
+    pub fn new(memory_limit: usize, shard_count: usize) -> Self {
         let n = shard_count.max(1);
         let global = Arc::new(GlobalAccounting::new(memory_limit));
+        let replication = Arc::new(crate::replication::ReplicationState::new());
         let shards = (0..n)
-            .map(|_| RwLock::new(Db::with_global(Arc::clone(&global))))
+            .map(|_| {
+                let mut db = Db::with_global(Arc::clone(&global));
+                db.replication = Some(Arc::clone(&replication));
+                RwLock::new(db)
+            })
             .collect::<Vec<_>>()
             .into_boxed_slice();
         Self {
@@ -981,7 +1431,139 @@ impl StoreShards {
             hasher: RandomState::new(),
             global,
             exec_gate: tokio::sync::RwLock::new(()),
+            cold_store: None,
+            key_waiters: parking_lot::Mutex::new(HashMap::new()),
+            scripts: RwLock::new(HashMap::new()),
+            replication,
         }
+    }
+
+    pub fn replication(&self) -> &Arc<crate::replication::ReplicationState> {
+        &self.replication
+    }
+
+    pub(crate) fn replace_all_from_replication(
+        &self,
+        entries: HashMap<String, HashMap<String, Entry>>,
+    ) {
+        self.apply_replicated_flush_all();
+        for (ns, ns_map) in entries {
+            for (key, entry) in ns_map {
+                self.apply_replicated_put(&ns, &key, entry);
+            }
+        }
+    }
+
+    pub(crate) fn apply_replicated_put(&self, ns: &str, key: &str, entry: Entry) {
+        let mut db = self.write_shard(ns, key);
+        if let Some(cold) = db.cold_store.as_ref() {
+            let _ = cold.put_entry(ns, key, &entry);
+        }
+        db.put_hot_no_wal(ns, key, entry);
+        drop(db);
+        self.notify_key(ns, key);
+    }
+
+    pub(crate) fn apply_replicated_delete(&self, ns: &str, key: &str) {
+        let mut db = self.write_shard(ns, key);
+        let saved_repl = db.replication.take();
+        let (_, m) = db.delete_any_deferred(ns, key);
+        db.replication = saved_repl;
+        drop(db);
+        m.emit();
+    }
+
+    pub(crate) fn apply_replicated_flush_all(&self) {
+        let mut guards = self.write_all();
+        for db in &mut guards {
+            db.clear_local();
+        }
+        drop(guards);
+        self.global.reset_all();
+        if let Some(cold) = self.cold_store.as_ref() {
+            let _ = cold.clear_all();
+        }
+    }
+
+    pub(crate) fn apply_replicated_flush_ns(&self, ns: &str) {
+        let mut guards = self.write_all();
+        for db in &mut guards {
+            let saved_repl = db.replication.take();
+            let keys: Vec<String> = db
+                .entries
+                .get(ns)
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default();
+            for k in keys {
+                let (_, m) = db.delete_any_deferred(ns, &k);
+                m.emit();
+            }
+            db.replication = saved_repl;
+        }
+    }
+
+    pub(crate) fn load_script(&self, sha1: String, script: Vec<u8>) {
+        self.scripts.write().insert(sha1, script);
+    }
+
+    pub(crate) fn get_script(&self, sha1: &str) -> Option<Vec<u8>> {
+        self.scripts.read().get(sha1).cloned()
+    }
+
+    pub(crate) fn script_exists(&self, sha1: &str) -> bool {
+        self.scripts.read().contains_key(sha1)
+    }
+
+    pub(crate) fn flush_scripts(&self) {
+        self.scripts.write().clear();
+    }
+
+    pub(crate) fn subscribe_key(&self, ns: &str, key: &str) -> Arc<tokio::sync::Notify> {
+        let mut waiters = self.key_waiters.lock();
+        if let Some(n) = waiters.get(&(ns.to_owned(), key.to_owned())) {
+            return Arc::clone(n);
+        }
+        let n = Arc::new(tokio::sync::Notify::new());
+        waiters.insert((ns.to_owned(), key.to_owned()), Arc::clone(&n));
+        n
+    }
+
+    pub(crate) fn unsubscribe_key(&self, ns: &str, key: &str, notify: Arc<tokio::sync::Notify>) {
+        drop(notify);
+        let mut waiters = self.key_waiters.lock();
+        let k = (ns.to_owned(), key.to_owned());
+        if let Some(existing) = waiters.get(&k)
+            && Arc::strong_count(existing) == 1
+        {
+            waiters.remove(&k);
+        }
+    }
+
+    pub(crate) fn notify_key(&self, ns: &str, key: &str) {
+        let mut waiters = self.key_waiters.lock();
+        let k = (ns.to_owned(), key.to_owned());
+        if let Some(notify) = waiters.get(&k) {
+            notify.notify_waiters();
+            if Arc::strong_count(notify) == 1 {
+                waiters.remove(&k);
+            }
+        }
+    }
+
+    pub fn with_cold_store(mut self, cold: Arc<ColdStore>) -> Self {
+        for shard in self.shards.iter() {
+            shard.write().cold_store = Some(Arc::clone(&cold));
+        }
+        self.cold_store = Some(cold);
+        self
+    }
+
+    pub(crate) fn has_cold_keys(&self) -> bool {
+        self.global.cold_keys() > 0
+    }
+
+    pub fn cold_keys(&self) -> usize {
+        self.global.cold_keys()
     }
 
     pub(crate) async fn enter_command(&self) -> tokio::sync::RwLockReadGuard<'_, ()> {
@@ -996,8 +1578,12 @@ impl StoreShards {
         self.global.metric_namespace(namespace)
     }
 
-    /// Apply eviction configuration to every shard.
-    pub(crate) fn with_eviction(
+    pub fn with_namespace_memory_limits(self, limits: HashMap<String, usize>) -> Self {
+        self.global.set_namespace_limits(limits);
+        self
+    }
+
+    pub fn with_eviction(
         self,
         threshold: f64,
         policy: EvictionPolicy,
@@ -1012,8 +1598,6 @@ impl StoreShards {
         self
     }
 
-    /// Which shard owns `(namespace, key)`. Mirrors the sharded backend's
-    /// hashing so distribution is uniform.
     pub(crate) fn shard_index(&self, ns: &str, key: &str) -> usize {
         let mut h = self.hasher.build_hasher();
         ns.as_bytes().hash(&mut h);
@@ -1064,7 +1648,7 @@ impl StoreShards {
         self.shards.iter().map(|s| s.read().total_keys()).sum()
     }
 
-    pub(crate) fn snapshot_entries(&self) -> HashMap<String, HashMap<String, Entry>> {
+    pub fn snapshot_entries(&self) -> HashMap<String, HashMap<String, Entry>> {
         let guards = self.read_all();
         let mut out: HashMap<String, HashMap<String, Entry>> = HashMap::new();
         for db in &guards {
@@ -1078,13 +1662,164 @@ impl StoreShards {
         out
     }
 
-    pub(crate) fn load_entries(&self, entries: HashMap<String, HashMap<String, Entry>>) {
+    pub fn load_entries(&self, entries: HashMap<String, HashMap<String, Entry>>) {
         for (ns, ns_map) in entries {
             for (key, entry) in ns_map {
                 let mut db = self.write_shard(&ns, &key);
                 db.put(&ns, &key, entry);
             }
         }
+    }
+
+    pub fn load_from_cold(&self) -> io::Result<usize> {
+        let Some(cold) = self.cold_store.as_ref() else {
+            return Ok(0);
+        };
+        let loaded = cold.load_all()?;
+        let count = loaded.len();
+        for (ns, key, entry) in loaded {
+            let mut db = self.write_shard(&ns, &key);
+            let policy = db.policy_for_namespace(&ns);
+            let size = Db::entry_size(&ns, &key, entry.value.byte_len());
+            if policy.is_tiered() && db.global.overflow_bytes(&ns, size, None) > 0 {
+                let meta = ColdMeta::from_entry(&entry);
+                db.insert_cold_meta(&ns, &key, meta);
+            } else {
+                db.put_hot_no_wal(&ns, &key, entry);
+            }
+        }
+        Ok(count)
+    }
+
+    pub(crate) fn evict_across_shards(&self, namespace: &str, net_delta: usize) -> bool {
+        if self.global.overflow_bytes(namespace, net_delta, None) == 0 {
+            return true;
+        }
+        for shard in self.shards.iter() {
+            let mut db = shard.write();
+            if db.evict_for_write(namespace, net_delta) {
+                return true;
+            }
+        }
+        self.global.overflow_bytes(namespace, net_delta, None) == 0
+    }
+
+    pub(crate) async fn promote_if_cold(&self, ns: &str, key: &str) {
+        if !self.has_cold_keys() {
+            return;
+        }
+        let cold_state = {
+            let db = self.read_shard(ns, key);
+            db.cold_entries
+                .get(ns)
+                .and_then(|m| m.get(key))
+                .map(|meta| meta.is_expired())
+        };
+        match cold_state {
+            None => return,
+            Some(true) => {
+                let mut db = self.write_shard(ns, key);
+                let (removed, m) = db.delete_any_deferred(ns, key);
+                drop(db);
+                if removed {
+                    m.emit();
+                    let metric_ns = self.metric_namespace(ns);
+                    metrics::counter!(
+                        "kvns_expirations_total",
+                        "namespace" => metric_ns,
+                        "mode" => "lazy"
+                    )
+                    .increment(1);
+                }
+                return;
+            }
+            Some(false) => {}
+        }
+
+        let Some(cold) = self.cold_store.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let ns_owned = ns.to_owned();
+        let key_owned = key.to_owned();
+        let wal_start = Instant::now();
+        let fetched = match tokio::task::spawn_blocking(move || {
+            cold.get_entry(&ns_owned, &key_owned)
+        })
+        .await
+        {
+            Ok(Ok(maybe_entry)) => {
+                record_wal_op("get", wal_start, true);
+                maybe_entry
+            }
+            Ok(Err(e)) => {
+                record_wal_op("get", wal_start, false);
+                tracing::warn!(error = %e, namespace = ns, key, "failed to promote entry from cold store");
+                return;
+            }
+            Err(e) => {
+                record_wal_op("get", wal_start, false);
+                tracing::warn!(error = %e, namespace = ns, key, "cold store promotion task failed");
+                return;
+            }
+        };
+
+        let mut db = self.write_shard(ns, key);
+        let Some(meta) = db.cold_entries.get(ns).and_then(|m| m.get(key)).cloned() else {
+            return;
+        };
+        if meta.is_expired() {
+            let (removed, m) = db.delete_any_deferred(ns, key);
+            drop(db);
+            if removed {
+                m.emit();
+                let metric_ns = self.metric_namespace(ns);
+                metrics::counter!(
+                    "kvns_expirations_total",
+                    "namespace" => metric_ns,
+                    "mode" => "lazy"
+                )
+                .increment(1);
+            }
+            return;
+        }
+
+        match fetched {
+            Some(mut entry) => {
+                entry.expiry = meta.expiry;
+                let size = Db::entry_size(ns, key, entry.value.byte_len());
+                if !db.evict_for_write(ns, size) {
+                    drop(db);
+                    self.evict_across_shards(ns, size);
+                    db = self.write_shard(ns, key);
+                    if db.cold_entries.get(ns).and_then(|m| m.get(key)).is_none() {
+                        return;
+                    }
+                }
+                let m = db.put_deferred_inner(ns, key, entry, false);
+                let metric_ns = self.metric_namespace(ns);
+                drop(db);
+                m.emit();
+                metrics::counter!("kvns_tier_promotions_total", "namespace" => metric_ns)
+                    .increment(1);
+            }
+            None => {
+                let (removed, m) = db.delete_any_deferred(ns, key);
+                drop(db);
+                if removed {
+                    m.emit();
+                }
+            }
+        }
+    }
+
+    pub fn flush_cold(&self) -> io::Result<()> {
+        if let Some(cold) = self.cold_store.as_ref() {
+            let wal_start = Instant::now();
+            let res = cold.flush();
+            record_wal_op("flush", wal_start, res.is_ok());
+            return res;
+        }
+        Ok(())
     }
 
     pub(crate) fn flush_all(&self) {
@@ -1094,10 +1829,21 @@ impl StoreShards {
         }
         drop(guards);
         self.global.reset_all();
+        if let Some(cold) = self.cold_store.as_ref() {
+            let wal_start = Instant::now();
+            match cold.clear_all() {
+                Ok(()) => record_wal_op("clear", wal_start, true),
+                Err(e) => {
+                    record_wal_op("clear", wal_start, false);
+                    tracing::warn!(error = %e, "failed to clear cold store on flush");
+                }
+            }
+        }
+        self.replication.record_flush_all();
     }
 }
 
-pub(crate) type Store = Arc<StoreShards>;
+pub type Store = Arc<StoreShards>;
 
 #[cfg(test)]
 mod tests {

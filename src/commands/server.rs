@@ -1,10 +1,16 @@
 use std::collections::HashSet;
-use std::time::Duration;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::{ConnState, MAX_CLIENT_NAME_LEN, MAX_DEBUG_SLEEP_SECS};
+use crate::auth::AuthOutcome;
+use crate::persist::{encode_snapshot, save_entries};
+use crate::replication::{ReplicationOp, RoleInfo};
 use crate::resp::{
-    resp_array, resp_bulk, resp_err, resp_err_not_integer, resp_err_unknown_subcommand, resp_int,
-    resp_map, resp_null, resp_ok, resp_usize, resp_verbatim, wrong_args,
+    append_array_header, append_bulk, resp_array, resp_bulk, resp_err, resp_err_noauth,
+    resp_err_noperm, resp_err_not_integer, resp_err_unknown_subcommand, resp_err_wrongpass,
+    resp_int, resp_map, resp_null, resp_ok, resp_usize, resp_verbatim, wrong_args,
 };
 use crate::store::Store;
 
@@ -24,6 +30,55 @@ pub(super) async fn cmd_hello(
     } else {
         conn.resp_version
     };
+
+    let mut i = 2;
+    while i < args.len() {
+        if args[i].eq_ignore_ascii_case(b"AUTH") {
+            if i + 2 >= args.len() {
+                return resp_err("syntax error");
+            }
+            let password = &args[i + 2];
+            if let Some(auth) = conn.auth.as_ref()
+                && auth.is_enabled()
+            {
+                match auth.authenticate(password) {
+                    AuthOutcome::Admin => {
+                        conn.authenticated = true;
+                        conn.pinned_namespace = None;
+                        metrics::counter!("kvns_auth_attempts_total", "result" => "admin")
+                            .increment(1);
+                    }
+                    AuthOutcome::Namespace(ns) => {
+                        conn.authenticated = true;
+                        conn.pinned_namespace = Some(ns);
+                        metrics::counter!("kvns_auth_attempts_total", "result" => "namespace")
+                            .increment(1);
+                    }
+                    AuthOutcome::Invalid => {
+                        metrics::counter!("kvns_auth_attempts_total", "result" => "invalid")
+                            .increment(1);
+                        tracing::warn!(client_id = conn.client_id, "HELLO authentication failed");
+                        return resp_err_wrongpass();
+                    }
+                }
+            }
+            i += 3;
+        } else if args[i].eq_ignore_ascii_case(b"SETNAME") {
+            if i + 1 >= args.len() {
+                return resp_err("syntax error");
+            }
+            conn.client_name = Some(args[i + 1].clone());
+            i += 2;
+        } else {
+            return resp_err("syntax error");
+        }
+    }
+
+    if !conn.authenticated {
+        metrics::counter!("kvns_auth_rejections_total", "reason" => "noauth").increment(1);
+        return resp_err_noauth();
+    }
+
     conn.resp_version = version;
 
     let id_str = conn.client_id.to_string();
@@ -65,6 +120,8 @@ pub(super) async fn cmd_hello(
 pub(super) fn cmd_reset(conn: &mut ConnState) -> std::borrow::Cow<'static, [u8]> {
     conn.resp_version = 2;
     conn.client_name = None;
+    conn.pinned_namespace = None;
+    conn.authenticated = !conn.auth.as_ref().is_some_and(|a| a.is_enabled());
     std::borrow::Cow::Borrowed(b"+RESET\r\n")
 }
 
@@ -89,11 +146,30 @@ pub(super) async fn cmd_select(
     }
 }
 
-pub(super) async fn cmd_dbsize(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static, [u8]> {
+pub(super) async fn cmd_dbsize(
+    args: &[Vec<u8>],
+    store: &Store,
+    pinned_ns: Option<&str>,
+) -> std::borrow::Cow<'static, [u8]> {
     if args.len() != 1 {
         return wrong_args(&args[0]);
     }
-    resp_usize(store.total_keys())
+    match pinned_ns {
+        None => resp_usize(store.total_keys()),
+        Some(target) => {
+            let guards = store.read_all();
+            let mut count = 0usize;
+            for db in &guards {
+                if let Some(m) = db.entries.get(target) {
+                    count += m.values().filter(|e| !e.is_expired()).count();
+                }
+                if let Some(m) = db.cold_entries.get(target) {
+                    count += m.values().filter(|e| !e.is_expired()).count();
+                }
+            }
+            resp_usize(count)
+        }
+    }
 }
 
 pub(super) async fn cmd_flushdb(
@@ -318,10 +394,294 @@ pub(super) async fn cmd_wait(_args: &[Vec<u8>], _store: &Store) -> std::borrow::
     resp_int(0)
 }
 
-pub(super) async fn cmd_xadd(_args: &[Vec<u8>], _store: &Store) -> std::borrow::Cow<'static, [u8]> {
-    resp_err("stream type not supported")
+pub(super) async fn cmd_role(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static, [u8]> {
+    if args.len() != 1 {
+        return wrong_args(&args[0]);
+    }
+    let mut out = Vec::new();
+    match store.replication().role() {
+        RoleInfo::Master { offset } => {
+            append_array_header(&mut out, 3);
+            append_bulk(&mut out, b"master");
+            out.extend_from_slice(format!(":{offset}\r\n").as_bytes());
+            append_array_header(&mut out, 0);
+        }
+        RoleInfo::Replica {
+            host,
+            port,
+            connected,
+            offset,
+        } => {
+            append_array_header(&mut out, 5);
+            append_bulk(&mut out, b"slave");
+            append_bulk(&mut out, host.as_bytes());
+            out.extend_from_slice(format!(":{port}\r\n").as_bytes());
+            append_bulk(&mut out, if connected { b"connected" } else { b"connect" });
+            out.extend_from_slice(format!(":{offset}\r\n").as_bytes());
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }
 
-// ═══════════════════════════════════════════════════════════════════════════════
-// TRANSACTION COMMANDS (MULTI / EXEC / DISCARD / WATCH / UNWATCH)
-// ═══════════════════════════════════════════════════════════════════════════════
+pub(super) async fn cmd_replicaof(
+    args: &[Vec<u8>],
+    store: &Store,
+    conn: &ConnState,
+) -> std::borrow::Cow<'static, [u8]> {
+    if conn.pinned_namespace.is_some() {
+        return resp_err_noperm();
+    }
+    if args.len() != 3 {
+        return wrong_args(&args[0]);
+    }
+    if args[1].eq_ignore_ascii_case(b"NO") && args[2].eq_ignore_ascii_case(b"ONE") {
+        store.replication().promote_to_master();
+        return resp_ok();
+    }
+    let host = String::from_utf8_lossy(&args[1]).into_owned();
+    let port: u16 = match std::str::from_utf8(&args[2])
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
+        Some(p) if p > 0 => p,
+        _ => return resp_err("Invalid port number"),
+    };
+    let auth = std::env::var("KVNS_REPLICA_AUTH")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("KVNS_REQUIREPASS")
+                .ok()
+                .filter(|s| !s.is_empty())
+        });
+    store
+        .replication()
+        .set_replica_of(Arc::clone(store), host, port, auth);
+    resp_ok()
+}
+
+fn encode_delta_reply(offset: u64, ops: &[ReplicationOp]) -> std::borrow::Cow<'static, [u8]> {
+    let mut out = Vec::new();
+    append_array_header(&mut out, 3);
+    append_bulk(&mut out, b"DELTA");
+    append_bulk(&mut out, offset.to_string().as_bytes());
+    append_array_header(&mut out, ops.len());
+    for op in ops {
+        match op {
+            ReplicationOp::Put { ns, key, encoded } => {
+                append_array_header(&mut out, 4);
+                append_bulk(&mut out, b"PUT");
+                append_bulk(&mut out, ns.as_bytes());
+                append_bulk(&mut out, key.as_bytes());
+                append_bulk(&mut out, encoded);
+            }
+            ReplicationOp::Delete { ns, key } => {
+                append_array_header(&mut out, 3);
+                append_bulk(&mut out, b"DEL");
+                append_bulk(&mut out, ns.as_bytes());
+                append_bulk(&mut out, key.as_bytes());
+            }
+            ReplicationOp::FlushAll => {
+                append_array_header(&mut out, 1);
+                append_bulk(&mut out, b"FLUSHALL");
+            }
+            ReplicationOp::FlushNs { ns } => {
+                append_array_header(&mut out, 2);
+                append_bulk(&mut out, b"FLUSHNS");
+                append_bulk(&mut out, ns.as_bytes());
+            }
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+pub(super) async fn cmd_kvns_sync(
+    args: &[Vec<u8>],
+    store: &Store,
+    conn: &ConnState,
+) -> std::borrow::Cow<'static, [u8]> {
+    if conn.pinned_namespace.is_some() {
+        return resp_err_noperm();
+    }
+    if args.len() != 2 {
+        return wrong_args(&args[0]);
+    }
+    let since_offset: u64 = match std::str::from_utf8(&args[1])
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
+        Some(n) => n,
+        None => return resp_err_not_integer(),
+    };
+
+    let repl = store.replication();
+    repl.enable_backlog();
+
+    if since_offset == 0 {
+        let (offset, snap_bytes) = {
+            let _guard = store.enter_command().await;
+            let offset = repl.current_offset();
+            let snap = store.snapshot_entries();
+            match encode_snapshot(&snap) {
+                Ok(b) => (offset, b),
+                Err(e) => return resp_err(&format!("snapshot encode failed: {e}")),
+            }
+        };
+        let mut out = Vec::new();
+        append_array_header(&mut out, 3);
+        append_bulk(&mut out, b"FULL");
+        append_bulk(&mut out, offset.to_string().as_bytes());
+        append_bulk(&mut out, &snap_bytes);
+        return std::borrow::Cow::Owned(out);
+    }
+
+    let notify = repl.notify();
+    let notified = notify.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+
+    match repl.delta_since(since_offset) {
+        None => {
+            let (offset, snap_bytes) = {
+                let _guard = store.enter_command().await;
+                let offset = repl.current_offset();
+                let snap = store.snapshot_entries();
+                match encode_snapshot(&snap) {
+                    Ok(b) => (offset, b),
+                    Err(e) => return resp_err(&format!("snapshot encode failed: {e}")),
+                }
+            };
+            let mut out = Vec::new();
+            append_array_header(&mut out, 3);
+            append_bulk(&mut out, b"FULL");
+            append_bulk(&mut out, offset.to_string().as_bytes());
+            append_bulk(&mut out, &snap_bytes);
+            std::borrow::Cow::Owned(out)
+        }
+        Some((offset, ops)) if !ops.is_empty() => encode_delta_reply(offset, &ops),
+        Some(_) => {
+            let _ = tokio::time::timeout(Duration::from_millis(250), notified).await;
+            match repl.delta_since(since_offset) {
+                Some((offset, ops)) => encode_delta_reply(offset, &ops),
+                None => {
+                    let (offset, snap_bytes) = {
+                        let _guard = store.enter_command().await;
+                        let offset = repl.current_offset();
+                        let snap = store.snapshot_entries();
+                        match encode_snapshot(&snap) {
+                            Ok(b) => (offset, b),
+                            Err(e) => return resp_err(&format!("snapshot encode failed: {e}")),
+                        }
+                    };
+                    let mut out = Vec::new();
+                    append_array_header(&mut out, 3);
+                    append_bulk(&mut out, b"FULL");
+                    append_bulk(&mut out, offset.to_string().as_bytes());
+                    append_bulk(&mut out, &snap_bytes);
+                    std::borrow::Cow::Owned(out)
+                }
+            }
+        }
+    }
+}
+
+fn resolve_backup_path(
+    args: &[Vec<u8>],
+    store: &Store,
+) -> Result<PathBuf, std::borrow::Cow<'static, [u8]>> {
+    if args.len() == 2 {
+        let p = String::from_utf8_lossy(&args[1]).into_owned();
+        if p.is_empty() {
+            return Err(resp_err("invalid backup path"));
+        }
+        return Ok(PathBuf::from(p));
+    }
+    store.replication().backup_path().ok_or_else(|| {
+        resp_err(
+            "no backup path configured (pass explicit path or set KVNS_DATA_DIR/KVNS_PERSIST_PATH)",
+        )
+    })
+}
+
+pub(super) async fn cmd_save(
+    args: &[Vec<u8>],
+    store: &Store,
+    conn: &ConnState,
+) -> std::borrow::Cow<'static, [u8]> {
+    if conn.pinned_namespace.is_some() {
+        return resp_err_noperm();
+    }
+    if args.len() > 2 {
+        return wrong_args(&args[0]);
+    }
+    let path = match resolve_backup_path(args, store) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    if let Err(e) = store.flush_cold() {
+        return resp_err(&format!("WAL flush failed: {e}"));
+    }
+    let snapshot = store.snapshot_entries();
+    let res = tokio::task::spawn_blocking(move || save_entries(&snapshot, &path)).await;
+    match res {
+        Ok(Ok(())) => {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            store.replication().record_save(now);
+            resp_ok()
+        }
+        Ok(Err(e)) => resp_err(&format!("SAVE failed: {e}")),
+        Err(e) => resp_err(&format!("SAVE task failed: {e}")),
+    }
+}
+
+pub(super) async fn cmd_bgsave(
+    args: &[Vec<u8>],
+    store: &Store,
+    conn: &ConnState,
+) -> std::borrow::Cow<'static, [u8]> {
+    if conn.pinned_namespace.is_some() {
+        return resp_err_noperm();
+    }
+    if args.len() > 2 {
+        return wrong_args(&args[0]);
+    }
+    let path = match resolve_backup_path(args, store) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let store_bg = Arc::clone(store);
+    tokio::task::spawn_blocking(move || {
+        if let Err(e) = store_bg.flush_cold() {
+            tracing::error!(error = %e, "BGSAVE WAL flush failed");
+            return;
+        }
+        let snapshot = store_bg.snapshot_entries();
+        match save_entries(&snapshot, &path) {
+            Ok(()) => {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                store_bg.replication().record_save(now);
+                tracing::info!(path = %path.display(), "BGSAVE completed");
+            }
+            Err(e) => {
+                tracing::error!(error = %e, path = %path.display(), "BGSAVE failed");
+            }
+        }
+    });
+    std::borrow::Cow::Borrowed(b"+Background saving started\r\n")
+}
+
+pub(super) async fn cmd_lastsave(
+    args: &[Vec<u8>],
+    store: &Store,
+) -> std::borrow::Cow<'static, [u8]> {
+    if args.len() != 1 {
+        return wrong_args(&args[0]);
+    }
+    resp_int(store.replication().last_save_unix() as i64)
+}

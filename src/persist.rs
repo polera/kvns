@@ -8,7 +8,10 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::watch;
 use tracing::{debug, error, info};
 
-use crate::store::{Db, Entry, Store, Value, ValueCell, ZEntry, ZSetData};
+use crate::store::{
+    Db, Entry, Store, StreamConsumerGroup, StreamData, StreamEntry, StreamId, StreamPendingEntry,
+    Value, ValueCell, ZEntry, ZSetData,
+};
 
 // ── Serializable mirror types ─────────────────────────────────────────────────
 
@@ -26,6 +29,38 @@ struct PersistedZEntry {
     member: Vec<u8>,
 }
 
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+struct PersistedStreamEntry {
+    ms: u64,
+    seq: u64,
+    fields: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+struct PersistedStreamPending {
+    ms: u64,
+    seq: u64,
+    consumer: Vec<u8>,
+    delivered_at_ms: u64,
+    delivery_count: u64,
+}
+
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+struct PersistedStreamGroup {
+    name: Vec<u8>,
+    last_ms: u64,
+    last_seq: u64,
+    pending: Vec<PersistedStreamPending>,
+}
+
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+struct PersistedStreamData {
+    entries: Vec<PersistedStreamEntry>,
+    last_ms: u64,
+    last_seq: u64,
+    groups: Vec<PersistedStreamGroup>,
+}
+
 /// rkyv mirror of `Value`. Uses `Vec` instead of `VecDeque` (not yet supported
 /// by rkyv) and is converted to/from the store type at persist boundaries.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -35,6 +70,7 @@ enum PersistedValue {
     Hash(Vec<PersistedHashEntry>),
     Set(Vec<Vec<u8>>),
     ZSet(Vec<PersistedZEntry>),
+    Stream(PersistedStreamData),
 }
 
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -76,6 +112,39 @@ impl From<&Value> for PersistedValue {
                     })
                     .collect(),
             ),
+            Value::Stream(data) => PersistedValue::Stream(PersistedStreamData {
+                entries: data
+                    .entries
+                    .iter()
+                    .map(|e| PersistedStreamEntry {
+                        ms: e.id.ms,
+                        seq: e.id.seq,
+                        fields: e.fields.clone(),
+                    })
+                    .collect(),
+                last_ms: data.last_id.ms,
+                last_seq: data.last_id.seq,
+                groups: data
+                    .groups
+                    .iter()
+                    .map(|(name, g)| PersistedStreamGroup {
+                        name: name.clone(),
+                        last_ms: g.last_delivered_id.ms,
+                        last_seq: g.last_delivered_id.seq,
+                        pending: g
+                            .pending
+                            .iter()
+                            .map(|(id, p)| PersistedStreamPending {
+                                ms: id.ms,
+                                seq: id.seq,
+                                consumer: p.consumer.clone(),
+                                delivered_at_ms: p.delivered_at_ms,
+                                delivery_count: p.delivery_count,
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+            }),
         }
     }
 }
@@ -120,6 +189,56 @@ impl From<PersistedValue> for Value {
                 });
                 Value::ZSet(ZSetData { sorted, index })
             }
+            PersistedValue::Stream(data) => Value::Stream(StreamData {
+                entries: data
+                    .entries
+                    .into_iter()
+                    .map(|e| StreamEntry {
+                        id: StreamId {
+                            ms: e.ms,
+                            seq: e.seq,
+                        },
+                        fields: e.fields,
+                    })
+                    .collect(),
+                last_id: StreamId {
+                    ms: data.last_ms,
+                    seq: data.last_seq,
+                },
+                groups: data
+                    .groups
+                    .into_iter()
+                    .map(|g| {
+                        let pending = g
+                            .pending
+                            .into_iter()
+                            .map(|p| {
+                                (
+                                    StreamId {
+                                        ms: p.ms,
+                                        seq: p.seq,
+                                    },
+                                    StreamPendingEntry {
+                                        consumer: p.consumer,
+                                        delivered_at_ms: p.delivered_at_ms,
+                                        delivery_count: p.delivery_count,
+                                    },
+                                )
+                            })
+                            .collect();
+                        (
+                            g.name,
+                            StreamConsumerGroup {
+                                last_delivered_id: StreamId {
+                                    ms: g.last_ms,
+                                    seq: g.last_seq,
+                                },
+                                pending,
+                            },
+                        )
+                    })
+                    .collect(),
+            }),
         }
     }
 }
@@ -155,6 +274,19 @@ fn persisted_to_entry(p: PersistedEntry) -> Option<Entry> {
         hits: AtomicU64::new(p.hits),
         expiry,
     })
+}
+
+pub fn encode_entry(entry: &Entry) -> io::Result<Vec<u8>> {
+    let persisted = entry_to_persisted(entry);
+    rkyv::to_bytes::<rkyv::rancor::Error>(&persisted)
+        .map(|aligned| aligned.into_vec())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+}
+
+pub fn decode_entry(bytes: &[u8]) -> io::Result<Option<Entry>> {
+    let persisted = rkyv::from_bytes::<PersistedEntry, rkyv::rancor::Error>(bytes)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    Ok(persisted_to_entry(persisted))
 }
 
 // ── Public I/O functions ──────────────────────────────────────────────────────
@@ -199,7 +331,29 @@ fn sync_parent_dir(path: &Path) {
     }
 }
 
-pub(crate) fn save_entries(
+pub fn encode_snapshot(entries: &HashMap<String, HashMap<String, Entry>>) -> io::Result<Vec<u8>> {
+    let persisted = persisted_db_from_entries(entries);
+    rkyv::to_bytes::<rkyv::rancor::Error>(&persisted)
+        .map(|b| b.to_vec())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+}
+
+pub fn decode_snapshot(bytes: &[u8]) -> io::Result<HashMap<String, HashMap<String, Entry>>> {
+    let persisted = rkyv::from_bytes::<PersistedDb, rkyv::rancor::Error>(bytes)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    let mut out: HashMap<String, HashMap<String, Entry>> = HashMap::new();
+    for (ns, ns_map) in persisted.entries {
+        let dst = out.entry(ns).or_default();
+        for (key, p_entry) in ns_map {
+            if let Some(entry) = persisted_to_entry(p_entry) {
+                dst.insert(key, entry);
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn save_entries(
     entries: &HashMap<String, HashMap<String, Entry>>,
     path: &Path,
 ) -> io::Result<()> {
@@ -233,7 +387,7 @@ pub(crate) fn save_entries(
     Ok(())
 }
 
-pub(crate) fn load(path: &Path, memory_limit: usize) -> io::Result<Db> {
+pub fn load(path: &Path, memory_limit: usize) -> io::Result<Db> {
     let bytes = fs::read(path)?;
     let persisted = rkyv::from_bytes::<PersistedDb, rkyv::rancor::Error>(&bytes)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
@@ -249,7 +403,7 @@ pub(crate) fn load(path: &Path, memory_limit: usize) -> io::Result<Db> {
     Ok(db)
 }
 
-pub(crate) async fn run_periodic_flush(
+pub async fn run_periodic_flush(
     store: Store,
     path: PathBuf,
     interval_secs: u64,

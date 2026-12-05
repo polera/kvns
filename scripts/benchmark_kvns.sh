@@ -21,19 +21,13 @@ require_cmd awk
 BENCH_DIR="${BENCH_DIR:-/tmp/kvns-bench-$(date +%s)}"
 BENCH_TEST_TIME="${BENCH_TEST_TIME:-100}"
 BENCH_PIPE_REQUESTS="${BENCH_PIPE_REQUESTS:-200000}"
-BENCH_SHARDED_MODE="${BENCH_SHARDED_MODE:-0}"
 BENCH_SHARD_COUNT="${BENCH_SHARD_COUNT:-64}"
-BENCH_COMPARE_BOTH="${BENCH_COMPARE_BOTH:-0}"
 KVNS_PORT="${KVNS_PORT:-6480}"
 
 mkdir -p "$BENCH_DIR"
 
 echo "Building release binary..."
 cargo build --release >/dev/null
-
-ratio_to() {
-  awk -v a="$1" -v b="$2" 'BEGIN { if (b == 0) { print "n/a"; } else { printf "%.2fx", a / b } }'
-}
 
 collect_metric() {
   local dir="$1"
@@ -64,9 +58,7 @@ METRICS
 }
 
 run_suite() {
-  local mode="$1"
-  local out_dir="$2"
-  local name="$3"
+  local out_dir="$1"
   local kvns_pid=""
 
   mkdir -p "$out_dir"
@@ -79,10 +71,11 @@ run_suite() {
   }
   trap cleanup_local RETURN
 
-  echo "Starting kvns (${name}, BENCH_SHARDED_MODE=${mode}, BENCH_SHARD_COUNT=${BENCH_SHARD_COUNT})..."
+  echo "Starting kvns (KVNS_PORT=${KVNS_PORT}, KVNS_SHARD_COUNT=${BENCH_SHARD_COUNT})..."
+  KVNS_PORT="$KVNS_PORT" \
   KVNS_MEMORY_LIMIT=0 \
-  KVNS_SHARDED_MODE="$mode" \
   KVNS_SHARD_COUNT="$BENCH_SHARD_COUNT" \
+  KVNS_DATA_DIR="${KVNS_DATA_DIR:-$out_dir/data}" \
   target/release/kvns >"$out_dir/server.log" 2>&1 &
   kvns_pid=$!
 
@@ -94,7 +87,7 @@ run_suite() {
   done
   redis-cli -p "$KVNS_PORT" ping >/dev/null
 
-  echo "[${name}] Running direct SET benchmark..."
+  echo "Running direct SET benchmark..."
   memtier_benchmark \
     -s 127.0.0.1 -p "$KVNS_PORT" \
     -c 20 --test-time "$BENCH_TEST_TIME" -t 8 -d 256 \
@@ -103,7 +96,7 @@ run_suite() {
     --json-out-file "$out_dir/direct_set.json" \
     >"$out_dir/direct_set.cmd.log" 2>&1
 
-  echo "[${name}] Running direct GET benchmark..."
+  echo "Running direct GET benchmark..."
   memtier_benchmark \
     -s 127.0.0.1 -p "$KVNS_PORT" \
     -c 20 --test-time "$BENCH_TEST_TIME" -t 8 -d 256 \
@@ -112,7 +105,7 @@ run_suite() {
     --json-out-file "$out_dir/direct_get.json" \
     >"$out_dir/direct_get.cmd.log" 2>&1
 
-  echo "[${name}] Running pipelined SET benchmark..."
+  echo "Running pipelined SET benchmark..."
   memtier_benchmark \
     -s 127.0.0.1 -p "$KVNS_PORT" \
     --protocol redis --clients 30 --threads 8 --pipeline 30 \
@@ -121,7 +114,7 @@ run_suite() {
     --json-out-file "$out_dir/pipe_set.json" \
     >"$out_dir/pipe_set.cmd.log" 2>&1
 
-  echo "[${name}] Running pipelined GET benchmark..."
+  echo "Running pipelined GET benchmark..."
   memtier_benchmark \
     -s 127.0.0.1 -p "$KVNS_PORT" \
     --protocol redis --clients 30 --threads 8 --pipeline 30 \
@@ -172,65 +165,14 @@ print_mode_summary() {
   printf "%-26s %14s\n" "pipeline GET avg ms" "$pipe_get_lat"
 }
 
-print_compare_summary() {
-  local classic_metrics="$1"
-  local sharded_metrics="$2"
-
-  local c_direct_set_ops c_direct_get_ops c_pipe_set_ops c_pipe_get_ops
-  local c_direct_set_lat c_direct_get_lat c_pipe_set_lat c_pipe_get_lat
-  c_direct_set_ops="$(read_metric_value "$classic_metrics" DIRECT_SET_OPS)"
-  c_direct_get_ops="$(read_metric_value "$classic_metrics" DIRECT_GET_OPS)"
-  c_pipe_set_ops="$(read_metric_value "$classic_metrics" PIPE_SET_OPS)"
-  c_pipe_get_ops="$(read_metric_value "$classic_metrics" PIPE_GET_OPS)"
-  c_direct_set_lat="$(read_metric_value "$classic_metrics" DIRECT_SET_LAT)"
-  c_direct_get_lat="$(read_metric_value "$classic_metrics" DIRECT_GET_LAT)"
-  c_pipe_set_lat="$(read_metric_value "$classic_metrics" PIPE_SET_LAT)"
-  c_pipe_get_lat="$(read_metric_value "$classic_metrics" PIPE_GET_LAT)"
-
-  local s_direct_set_ops s_direct_get_ops s_pipe_set_ops s_pipe_get_ops
-  local s_direct_set_lat s_direct_get_lat s_pipe_set_lat s_pipe_get_lat
-  s_direct_set_ops="$(read_metric_value "$sharded_metrics" DIRECT_SET_OPS)"
-  s_direct_get_ops="$(read_metric_value "$sharded_metrics" DIRECT_GET_OPS)"
-  s_pipe_set_ops="$(read_metric_value "$sharded_metrics" PIPE_SET_OPS)"
-  s_pipe_get_ops="$(read_metric_value "$sharded_metrics" PIPE_GET_OPS)"
-  s_direct_set_lat="$(read_metric_value "$sharded_metrics" DIRECT_SET_LAT)"
-  s_direct_get_lat="$(read_metric_value "$sharded_metrics" DIRECT_GET_LAT)"
-  s_pipe_set_lat="$(read_metric_value "$sharded_metrics" PIPE_SET_LAT)"
-  s_pipe_get_lat="$(read_metric_value "$sharded_metrics" PIPE_GET_LAT)"
-
-  echo
-  echo "classic vs sharded"
-  printf "%-26s %14s %14s %14s\n" "Metric" "classic" "sharded" "sharded/classic"
-  printf "%-26s %14s %14s %14s\n" "direct SET ops/sec" "$c_direct_set_ops" "$s_direct_set_ops" "$(ratio_to "$s_direct_set_ops" "$c_direct_set_ops")"
-  printf "%-26s %14s %14s %14s\n" "direct GET ops/sec" "$c_direct_get_ops" "$s_direct_get_ops" "$(ratio_to "$s_direct_get_ops" "$c_direct_get_ops")"
-  printf "%-26s %14s %14s %14s\n" "pipeline SET ops/sec" "$c_pipe_set_ops" "$s_pipe_set_ops" "$(ratio_to "$s_pipe_set_ops" "$c_pipe_set_ops")"
-  printf "%-26s %14s %14s %14s\n" "pipeline GET ops/sec" "$c_pipe_get_ops" "$s_pipe_get_ops" "$(ratio_to "$s_pipe_get_ops" "$c_pipe_get_ops")"
-  printf "%-26s %14s %14s %14s\n" "direct SET avg ms" "$c_direct_set_lat" "$s_direct_set_lat" "$(ratio_to "$c_direct_set_lat" "$s_direct_set_lat")"
-  printf "%-26s %14s %14s %14s\n" "direct GET avg ms" "$c_direct_get_lat" "$s_direct_get_lat" "$(ratio_to "$c_direct_get_lat" "$s_direct_get_lat")"
-  printf "%-26s %14s %14s %14s\n" "pipeline SET avg ms" "$c_pipe_set_lat" "$s_pipe_set_lat" "$(ratio_to "$c_pipe_set_lat" "$s_pipe_set_lat")"
-  printf "%-26s %14s %14s %14s\n" "pipeline GET avg ms" "$c_pipe_get_lat" "$s_pipe_get_lat" "$(ratio_to "$c_pipe_get_lat" "$s_pipe_get_lat")"
-}
-
 echo
 echo "kvns benchmark run"
 echo "  artifacts: $BENCH_DIR"
-echo "  direct profile: -c 20 -t 4 -d 256 --test-time $BENCH_TEST_TIME --ratio 1:0 / 0:1"
+echo "  direct profile: -c 20 -t 8 -d 256 --test-time $BENCH_TEST_TIME --ratio 1:0 / 0:1"
 echo "  pipeline profile: --clients 30 --threads 8 --pipeline 30 --requests $BENCH_PIPE_REQUESTS"
 
-if [[ "$BENCH_COMPARE_BOTH" == "1" ]]; then
-  run_suite 0 "$BENCH_DIR/classic" "classic"
-  run_suite 1 "$BENCH_DIR/sharded" "sharded"
-  print_mode_summary "classic" "$BENCH_DIR/classic/metrics.env"
-  print_mode_summary "sharded" "$BENCH_DIR/sharded/metrics.env"
-  print_compare_summary "$BENCH_DIR/classic/metrics.env" "$BENCH_DIR/sharded/metrics.env"
-else
-  run_suite "$BENCH_SHARDED_MODE" "$BENCH_DIR" "single"
-  if [[ "$BENCH_SHARDED_MODE" == "1" ]]; then
-    print_mode_summary "sharded" "$BENCH_DIR/metrics.env"
-  else
-    print_mode_summary "classic" "$BENCH_DIR/metrics.env"
-  fi
-fi
+run_suite "$BENCH_DIR"
+print_mode_summary "kvns" "$BENCH_DIR/metrics.env"
 
 echo
 echo "Done."
