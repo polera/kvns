@@ -1,0 +1,83 @@
+services:
+  kvns-node1:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: kvns:local
+    container_name: kvns-node1
+    restart: unless-stopped
+    ports:
+      - "6481:6481"
+      - "9091:9091"
+    environment:
+      KVNS_HOST: 0.0.0.0
+      KVNS_PORT: 6481
+      KVNS_METRICS_HOST: 0.0.0.0
+      KVNS_METRICS_PORT: 9091
+      KVNS_DATA_DIR: /data/kvns
+      KVNS_CLUSTER_ENABLED: "true"
+      KVNS_CLUSTER_NODE_ID: node1
+      KVNS_CLUSTER_ANNOUNCE_IP: ${KVNS_CLUSTER_ANNOUNCE_IP:-127.0.0.1}
+      KVNS_CLUSTER_ANNOUNCE_PORT: 6481
+    volumes:
+      - kvns-node1-data:/data
+
+  kvns-node2:
+    image: kvns:local
+    container_name: kvns-node2
+    restart: unless-stopped
+    ports:
+      - "6482:6482"
+      - "9092:9092"
+    environment:
+      KVNS_HOST: 0.0.0.0
+      KVNS_PORT: 6482
+      KVNS_METRICS_HOST: 0.0.0.0
+      KVNS_METRICS_PORT: 9092
+      KVNS_DATA_DIR: /data/kvns
+      KVNS_CLUSTER_ENABLED: "true"
+      KVNS_CLUSTER_NODE_ID: node2
+      KVNS_CLUSTER_ANNOUNCE_IP: ${KVNS_CLUSTER_ANNOUNCE_IP:-127.0.0.1}
+      KVNS_CLUSTER_ANNOUNCE_PORT: 6482
+    volumes:
+      - kvns-node2-data:/data
+
+  kvns-node3:
+    image: kvns:local
+    container_name: kvns-node3
+    restart: unless-stopped
+    ports:
+      - "6483:6483"
+      - "9093:9093"
+    environment:
+      KVNS_HOST: 0.0.0.0
+      KVNS_PORT: 6483
+      KVNS_METRICS_HOST: 0.0.0.0
+      KVNS_METRICS_PORT: 9093
+      KVNS_DATA_DIR: /data/kvns
+      KVNS_CLUSTER_ENABLED: "true"
+      KVNS_CLUSTER_NODE_ID: node3
+      KVNS_CLUSTER_ANNOUNCE_IP: ${KVNS_CLUSTER_ANNOUNCE_IP:-127.0.0.1}
+      KVNS_CLUSTER_ANNOUNCE_PORT: 6483
+    volumes:
+      - kvns-node3-data:/data
+
+  kvns-cluster-init:
+    image: kvns:local
+    container_name: kvns-cluster-init
+    restart: "no"
+    depends_on:
+      - kvns-node1
+      - kvns-node2
+      - kvns-node3
+    command:
+      - --cluster-init
+      - --nodes
+      - node1:kvns-node1:6481,node2:kvns-node2:6482,node3:kvns-node3:6483
+      - --announce-ip
+      - ${KVNS_CLUSTER_ANNOUNCE_IP:-127.0.0.1}
+
+volumes:
+  kvns-node1-data:
+  kvns-node2-data:
+  kvns-node3-data:

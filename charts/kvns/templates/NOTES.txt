@@ -1,0 +1,21 @@
+kvns has been deployed in {{ .Values.mode }} mode.
+
+Service endpoint:
+  {{ include "kvns.fullname" . }}.{{ .Release.Namespace }}.svc.{{ .Values.clusterDomain }}:{{ .Values.service.port }}
+
+Metrics and probes:
+  http://{{ include "kvns.fullname" . }}.{{ .Release.Namespace }}.svc.{{ .Values.clusterDomain }}:{{ .Values.service.metricsPort }}/metrics
+  http://{{ include "kvns.fullname" . }}.{{ .Release.Namespace }}.svc.{{ .Values.clusterDomain }}:{{ .Values.service.metricsPort }}/readyz
+
+{{- if eq .Values.mode "cluster" }}
+
+Cluster nodes ({{ .Values.cluster.nodes }}):
+{{- $full := include "kvns.fullname" . }}
+{{- $headless := include "kvns.headlessServiceName" . }}
+{{- range $i := until (int .Values.cluster.nodes) }}
+  - {{ $full }}-{{ $i }}.{{ $headless }}.{{ $.Release.Namespace }}.svc.{{ $.Values.clusterDomain }}:{{ $.Values.config.port }}
+{{- end }}
+
+To rebalance slots after scaling cluster.nodes:
+  kubectl -n {{ .Release.Namespace }} exec {{ $full }}-0 -- kvns --rebalance --seed {{ $full }}-0.{{ $headless }}.{{ .Release.Namespace }}.svc.{{ .Values.clusterDomain }}:{{ .Values.config.port }}
+{{- end }}

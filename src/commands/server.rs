@@ -121,6 +121,8 @@ pub(super) fn cmd_reset(conn: &mut ConnState) -> std::borrow::Cow<'static, [u8]>
     conn.resp_version = 2;
     conn.client_name = None;
     conn.pinned_namespace = None;
+    conn.asking = false;
+    conn.readonly = false;
     conn.authenticated = !conn.auth.as_ref().is_some_and(|a| a.is_enabled());
     std::borrow::Cow::Borrowed(b"+RESET\r\n")
 }
@@ -390,8 +392,21 @@ pub(super) async fn cmd_debug(
     }
 }
 
-pub(super) async fn cmd_wait(_args: &[Vec<u8>], _store: &Store) -> std::borrow::Cow<'static, [u8]> {
-    resp_int(0)
+pub(super) async fn cmd_wait(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static, [u8]> {
+    if args.len() != 3 {
+        return wrong_args(&args[0]);
+    }
+    let Ok(numreplicas) = std::str::from_utf8(&args[1]).unwrap_or("").parse::<usize>() else {
+        return resp_err_not_integer();
+    };
+    let Ok(timeout_ms) = std::str::from_utf8(&args[2]).unwrap_or("").parse::<u64>() else {
+        return resp_err_not_integer();
+    };
+    let acked = store
+        .replication()
+        .wait_for_replicas(numreplicas, Duration::from_millis(timeout_ms))
+        .await;
+    resp_int(acked as i64)
 }
 
 pub(super) async fn cmd_role(args: &[Vec<u8>], store: &Store) -> std::borrow::Cow<'static, [u8]> {
@@ -503,7 +518,7 @@ pub(super) async fn cmd_kvns_sync(
     if conn.pinned_namespace.is_some() {
         return resp_err_noperm();
     }
-    if args.len() != 2 {
+    if args.len() < 2 || args.len() > 3 {
         return wrong_args(&args[0]);
     }
     let since_offset: u64 = match std::str::from_utf8(&args[1])
@@ -516,8 +531,15 @@ pub(super) async fn cmd_kvns_sync(
 
     let repl = store.replication();
     repl.enable_backlog();
+    if let Some(raw_id) = args.get(2) {
+        let replica_id = String::from_utf8_lossy(raw_id);
+        if !replica_id.is_empty() {
+            repl.record_replica_ack(&replica_id, since_offset);
+        }
+    }
 
     if since_offset == 0 {
+        metrics::counter!("kvns_replication_full_syncs_total").increment(1);
         let (offset, snap_bytes) = {
             let _guard = store.enter_command().await;
             let offset = repl.current_offset();

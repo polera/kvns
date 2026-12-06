@@ -17,16 +17,29 @@ pub async fn serve_admin_http(
     addr: SocketAddr,
     prometheus: PrometheusHandle,
     ready: Arc<AtomicBool>,
+    cluster_ready: Arc<AtomicBool>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> io::Result<()> {
     let listener = TcpListener::bind(addr).await?;
-    serve_admin_listener(listener, prometheus, ready, &mut shutdown_rx).await
+    serve_admin_listener_with_cluster(listener, prometheus, ready, cluster_ready, &mut shutdown_rx)
+        .await
 }
 
 pub async fn serve_admin_listener(
     listener: TcpListener,
     prometheus: PrometheusHandle,
     ready: Arc<AtomicBool>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> io::Result<()> {
+    let cluster_ready = Arc::new(AtomicBool::new(true));
+    serve_admin_listener_with_cluster(listener, prometheus, ready, cluster_ready, shutdown_rx).await
+}
+
+pub async fn serve_admin_listener_with_cluster(
+    listener: TcpListener,
+    prometheus: PrometheusHandle,
+    ready: Arc<AtomicBool>,
+    cluster_ready: Arc<AtomicBool>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> io::Result<()> {
     loop {
@@ -36,8 +49,9 @@ pub async fn serve_admin_listener(
                     Ok((stream, _peer)) => {
                         let prom = prometheus.clone();
                         let ready = Arc::clone(&ready);
+                        let cluster_ready = Arc::clone(&cluster_ready);
                         tokio::spawn(async move {
-                            let _ = handle_http_connection(stream, prom, ready).await;
+                            let _ = handle_http_connection(stream, prom, ready, cluster_ready).await;
                         });
                     }
                     Err(e) => {
@@ -59,6 +73,7 @@ async fn handle_http_connection(
     mut stream: TcpStream,
     prometheus: PrometheusHandle,
     ready: Arc<AtomicBool>,
+    cluster_ready: Arc<AtomicBool>,
 ) -> io::Result<()> {
     let mut buf = vec![0u8; MAX_REQUEST_BYTES];
     let n = tokio::time::timeout(READ_TIMEOUT, stream.read(&mut buf))
@@ -86,7 +101,7 @@ async fn handle_http_connection(
         match path {
             "/healthz" => ("200 OK", "text/plain; charset=utf-8", "ok\n".to_string()),
             "/readyz" => {
-                if ready.load(Ordering::Acquire) {
+                if ready.load(Ordering::Acquire) && cluster_ready.load(Ordering::Acquire) {
                     ("200 OK", "text/plain; charset=utf-8", "ready\n".to_string())
                 } else {
                     (

@@ -1,10 +1,13 @@
 pub mod admin_http;
 pub mod auth;
+pub mod cluster;
 pub mod cold;
 pub mod commands;
 pub mod config;
+pub mod migration;
 pub mod persist;
 pub mod pubsub;
+pub mod rebalance;
 pub mod replication;
 pub mod resp;
 pub mod server;

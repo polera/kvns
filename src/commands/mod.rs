@@ -1,4 +1,5 @@
 mod bitmap;
+mod cluster;
 mod expiry;
 mod generic;
 mod geo;
@@ -29,6 +30,10 @@ pub(crate) use glob::glob_match;
 pub(crate) use pubsub::encode_pubsub_message;
 
 use bitmap::{cmd_bitcount, cmd_bitop, cmd_getbit, cmd_setbit};
+use cluster::{
+    cmd_asking, cmd_cluster, cmd_clusterx, cmd_kvns_import_batch, cmd_kvns_migrate_state,
+    cmd_readonly, cmd_readwrite,
+};
 use generic::{
     cmd_copy, cmd_del, cmd_exists, cmd_expire, cmd_expireat, cmd_expiretime, cmd_keys, cmd_object,
     cmd_persist, cmd_pexpire, cmd_pexpireat, cmd_pexpiretime, cmd_pttl, cmd_rename, cmd_renamenx,
@@ -118,6 +123,8 @@ pub struct ConnState {
     pub(crate) pubsub_rx_slot: Option<mpsc::Receiver<PubSubMessage>>,
     pub subscribed_channels: HashSet<String>,
     pub subscribed_patterns: HashSet<String>,
+    pub asking: bool,
+    pub readonly: bool,
 }
 
 impl ConnState {
@@ -142,6 +149,8 @@ impl ConnState {
             pubsub_rx_slot: None,
             subscribed_channels: HashSet::new(),
             subscribed_patterns: HashSet::new(),
+            asking: false,
+            readonly: false,
         }
     }
 
@@ -165,6 +174,8 @@ impl ConnState {
             pubsub_rx_slot: None,
             subscribed_channels: HashSet::new(),
             subscribed_patterns: HashSet::new(),
+            asking: false,
+            readonly: false,
         }
     }
 
@@ -184,6 +195,8 @@ impl ConnState {
             pubsub_rx_slot: None,
             subscribed_channels: HashSet::new(),
             subscribed_patterns: HashSet::new(),
+            asking: false,
+            readonly: false,
         }
     }
 
@@ -428,6 +441,150 @@ fn rewrite_pinned_args(cmd: &[u8], args: &[Vec<u8>], pinned_ns: &str) -> Vec<Vec
         _ => {}
     }
     out
+}
+
+fn extract_command_keys<'a>(cmd: &[u8], args: &'a [Vec<u8>]) -> Vec<&'a [u8]> {
+    if args.len() < 2 {
+        return Vec::new();
+    }
+    match cmd {
+        b"SET" | b"GET" | b"SETNX" | b"GETSET" | b"GETDEL" | b"GETEX" | b"APPEND" | b"STRLEN"
+        | b"INCR" | b"INCRBY" | b"DECR" | b"DECRBY" | b"INCRBYFLOAT" | b"SETRANGE"
+        | b"GETRANGE" | b"SUBSTR" | b"LPUSH" | b"RPUSH" | b"LPUSHX" | b"RPUSHX" | b"LPOP"
+        | b"RPOP" | b"LLEN" | b"LRANGE" | b"LINDEX" | b"LSET" | b"LREM" | b"LTRIM" | b"LINSERT"
+        | b"LPOS" | b"HSET" | b"HMSET" | b"HGET" | b"HDEL" | b"HEXISTS" | b"HGETALL" | b"HKEYS"
+        | b"HVALS" | b"HLEN" | b"HMGET" | b"HINCRBY" | b"HINCRBYFLOAT" | b"HRANDFIELD"
+        | b"SADD" | b"SREM" | b"SMEMBERS" | b"SCARD" | b"SISMEMBER" | b"SMISMEMBER" | b"SPOP"
+        | b"SRANDMEMBER" | b"ZADD" | b"ZRANGE" | b"ZRANGEBYSCORE" | b"ZREVRANGEBYSCORE"
+        | b"ZREVRANGE" | b"ZRANK" | b"ZREVRANK" | b"ZSCORE" | b"ZMSCORE" | b"ZREM" | b"ZCARD"
+        | b"ZCOUNT" | b"ZINCRBY" | b"ZRANGEBYLEX" | b"ZLEXCOUNT" | b"ZREMRANGEBYRANK"
+        | b"ZREMRANGEBYSCORE" | b"ZREMRANGEBYLEX" | b"ZPOPMIN" | b"ZPOPMAX" | b"ZRANDMEMBER"
+        | b"TYPE" | b"TTL" | b"PTTL" | b"EXPIRE" | b"EXPIREAT" | b"PEXPIRE" | b"PEXPIREAT"
+        | b"PERSIST" | b"EXPIRETIME" | b"PEXPIRETIME" | b"SETBIT" | b"GETBIT" | b"BITCOUNT"
+        | b"PFADD" | b"GEOADD" | b"GEOPOS" | b"GEODIST" | b"GEOSEARCH" | b"XADD" | b"XLEN"
+        | b"XRANGE" | b"XREVRANGE" | b"XDEL" | b"XTRIM" | b"XACK" | b"XPENDING" => {
+            vec![args[1].as_slice()]
+        }
+        b"XGROUP" | b"OBJECT" if args.len() >= 3 => vec![args[2].as_slice()],
+        b"BLPOP" | b"BRPOP" if args.len() >= 3 => {
+            args[1..args.len() - 1].iter().map(Vec::as_slice).collect()
+        }
+        b"RENAME" | b"RENAMENX" | b"COPY" | b"LMOVE" | b"SMOVE" => {
+            args.iter().skip(1).take(2).map(Vec::as_slice).collect()
+        }
+        b"DEL" | b"UNLINK" | b"EXISTS" | b"MGET" | b"SUNION" | b"SINTER" | b"SDIFF"
+        | b"SUNIONSTORE" | b"SINTERSTORE" | b"SDIFFSTORE" | b"TOUCH" | b"WATCH" | b"PFCOUNT"
+        | b"PFMERGE" => args[1..].iter().map(Vec::as_slice).collect(),
+        b"BITOP" if args.len() >= 4 => args[2..].iter().map(Vec::as_slice).collect(),
+        b"XREAD" | b"XREADGROUP" => {
+            if let Some(pos) = args.iter().position(|a| a.eq_ignore_ascii_case(b"STREAMS")) {
+                let rem = args.len().saturating_sub(pos + 1);
+                if rem >= 2 && rem.is_multiple_of(2) {
+                    let half = rem / 2;
+                    return args[pos + 1..pos + 1 + half]
+                        .iter()
+                        .map(Vec::as_slice)
+                        .collect();
+                }
+            }
+            Vec::new()
+        }
+        b"MSET" | b"MSETNX" => args[1..].iter().step_by(2).map(Vec::as_slice).collect(),
+        b"EVAL" | b"EVALSHA" if args.len() >= 3 => {
+            let numkeys = std::str::from_utf8(&args[2])
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0);
+            let end = (3 + numkeys).min(args.len());
+            args[3..end].iter().map(Vec::as_slice).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn is_write_command(cmd: &[u8]) -> bool {
+    !matches!(
+        cmd,
+        b"GET"
+            | b"MGET"
+            | b"STRLEN"
+            | b"GETRANGE"
+            | b"SUBSTR"
+            | b"GETBIT"
+            | b"BITCOUNT"
+            | b"PFCOUNT"
+            | b"GEOPOS"
+            | b"GEODIST"
+            | b"GEOSEARCH"
+            | b"LLEN"
+            | b"LRANGE"
+            | b"LINDEX"
+            | b"LPOS"
+            | b"HGET"
+            | b"HEXISTS"
+            | b"HGETALL"
+            | b"HKEYS"
+            | b"HVALS"
+            | b"HLEN"
+            | b"HMGET"
+            | b"HRANDFIELD"
+            | b"SMEMBERS"
+            | b"SCARD"
+            | b"SISMEMBER"
+            | b"SMISMEMBER"
+            | b"SUNION"
+            | b"SINTER"
+            | b"SDIFF"
+            | b"SRANDMEMBER"
+            | b"ZRANGE"
+            | b"ZRANGEBYSCORE"
+            | b"ZREVRANGEBYSCORE"
+            | b"ZREVRANGE"
+            | b"ZRANK"
+            | b"ZREVRANK"
+            | b"ZSCORE"
+            | b"ZMSCORE"
+            | b"ZCARD"
+            | b"ZCOUNT"
+            | b"ZRANGEBYLEX"
+            | b"ZLEXCOUNT"
+            | b"ZRANDMEMBER"
+            | b"EXISTS"
+            | b"TYPE"
+            | b"TTL"
+            | b"PTTL"
+            | b"EXPIRETIME"
+            | b"PEXPIRETIME"
+            | b"TOUCH"
+            | b"OBJECT"
+            | b"XLEN"
+            | b"XRANGE"
+            | b"XREVRANGE"
+            | b"XREAD"
+            | b"XPENDING"
+            | b"WATCH"
+    )
+}
+
+pub(super) fn route_decision_to_resp(
+    decision: crate::cluster::RouteDecision,
+) -> Option<std::borrow::Cow<'static, [u8]>> {
+    use crate::cluster::RouteDecision;
+    match decision {
+        RouteDecision::Local => None,
+        RouteDecision::Moved { slot, host, port } => Some(std::borrow::Cow::Owned(
+            format!("-MOVED {slot} {host}:{port}\r\n").into_bytes(),
+        )),
+        RouteDecision::Ask { slot, host, port } => Some(std::borrow::Cow::Owned(
+            format!("-ASK {slot} {host}:{port}\r\n").into_bytes(),
+        )),
+        RouteDecision::CrossSlot => Some(std::borrow::Cow::Borrowed(
+            b"-CROSSSLOT Keys in request don't hash to the same slot\r\n",
+        )),
+        RouteDecision::ClusterDown => Some(std::borrow::Cow::Borrowed(
+            b"-CLUSTERDOWN Hash slot not served\r\n",
+        )),
+    }
 }
 
 async fn promote_command_keys(cmd: &[u8], args: &[Vec<u8>], store: &Store) {
@@ -677,6 +834,13 @@ fn canonical_command_name(cmd: &[u8]) -> &'static str {
         b"SAVE" => "save",
         b"BGSAVE" => "bgsave",
         b"LASTSAVE" => "lastsave",
+        b"CLUSTER" => "cluster",
+        b"CLUSTERX" => "clusterx",
+        b"ASKING" => "asking",
+        b"READONLY" => "readonly",
+        b"READWRITE" => "readwrite",
+        b"KVNS.MIGRATE_STATE" => "kvns_migrate_state",
+        b"KVNS.IMPORT_BATCH" => "kvns_import_batch",
         _ => "unknown",
     }
 }
@@ -707,7 +871,15 @@ pub async fn dispatch(
         && conn.multi_state.is_none()
         && matches!(
             cmd,
-            b"BLPOP" | b"BRPOP" | b"XREAD" | b"XREADGROUP" | b"EVAL" | b"EVALSHA" | b"KVNS.SYNC"
+            b"BLPOP"
+                | b"BRPOP"
+                | b"XREAD"
+                | b"XREADGROUP"
+                | b"EVAL"
+                | b"EVALSHA"
+                | b"KVNS.SYNC"
+                | b"CLUSTERX"
+                | b"WAIT"
         )
     {
         dispatch_inner(args, store, conn, hub, false).await
@@ -811,6 +983,43 @@ async fn dispatch_inner(
         None
     };
     let args = pinned_args.as_deref().unwrap_or(args);
+
+    let was_asking = if cmd == b"ASKING" {
+        false
+    } else {
+        std::mem::take(&mut conn.asking)
+    };
+
+    if store.cluster().is_enabled() {
+        let keys = extract_command_keys(cmd, args);
+        if !keys.is_empty() {
+            let owned_eval_keys: Vec<Vec<u8>> = if matches!(cmd, b"EVAL" | b"EVALSHA")
+                && let Some(pinned) = conn.pinned_namespace.as_deref()
+            {
+                keys.iter().map(|k| prefix_key(pinned, k)).collect()
+            } else {
+                Vec::new()
+            };
+            let check_keys: Vec<&[u8]> = if owned_eval_keys.is_empty() {
+                keys
+            } else {
+                owned_eval_keys.iter().map(Vec::as_slice).collect()
+            };
+            let decision = store.cluster().route_keys(
+                &check_keys,
+                is_write_command(cmd),
+                conn.readonly,
+                was_asking,
+                |raw| {
+                    let (ns, k) = parse_ns_key(raw);
+                    store.key_exists_locally(&ns, &k)
+                },
+            );
+            if let Some(err_resp) = route_decision_to_resp(decision) {
+                return (err_resp, false);
+            }
+        }
+    }
 
     promote_command_keys(cmd, args, store).await;
 
@@ -983,6 +1192,13 @@ async fn dispatch_inner(
         b"SAVE" => cmd_save(args, store, conn).await,
         b"BGSAVE" => cmd_bgsave(args, store, conn).await,
         b"LASTSAVE" => cmd_lastsave(args, store).await,
+        b"CLUSTER" => cmd_cluster(args, store).await,
+        b"CLUSTERX" => cmd_clusterx(args, store, conn).await,
+        b"ASKING" => cmd_asking(args, conn).await,
+        b"READONLY" => cmd_readonly(args, conn).await,
+        b"READWRITE" => cmd_readwrite(args, conn).await,
+        b"KVNS.MIGRATE_STATE" => cmd_kvns_migrate_state(args, store, conn).await,
+        b"KVNS.IMPORT_BATCH" => cmd_kvns_import_batch(args, store, conn).await,
 
         b"SETBIT" => cmd_setbit(args, store).await,
         b"GETBIT" => cmd_getbit(args, store).await,

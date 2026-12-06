@@ -17,7 +17,8 @@ This project is an experiment and in part uses code generated with models from A
 - Memory-limit guardrails when configured (`KVNS_MEMORY_LIMIT` is capped at 70% of host RAM)
 - Incremental WAL persistence and tiered cold storage backed by `fjall` (enabled by default), plus online checkpoints (`SAVE`, `BGSAVE`, `LASTSAVE`)
 - Sandboxed Lua 5.1 scripting (`EVAL`, `EVALSHA`, `SCRIPT`) with namespace-pinned token isolation
-- Async primary-replica replication (`REPLICAOF`, `ROLE`) with initial snapshot sync and streaming deltas
+- Async primary-replica replication (`REPLICAOF`, `ROLE`, `WAIT`) with initial snapshot sync, streaming deltas, and optional inter-node TLS
+- Horizontal write sharding in Redis Cluster mode (16,384 CRC16 hash slots, `-MOVED`/`-ASK`/`-CROSSSLOT` routing, online slot migration, `--rebalance` CLI, 3-node Compose setup, and Helm chart)
 - Authentication (`AUTH`, `HELLO ... AUTH`) with admin passwords, namespace-pinned tokens, and live-reloadable TLS
 - Prometheus metrics and Kubernetes health probes (`/metrics`, `/healthz`, `/readyz`) with per-namespace labels
 - Structured logs via `tracing`
@@ -59,6 +60,7 @@ Command names are case-insensitive.
 | Scripting | `EVAL`, `EVALSHA`, `SCRIPT LOAD`, `SCRIPT EXISTS`, `SCRIPT FLUSH` |
 | Pub/Sub | `SUBSCRIBE`, `UNSUBSCRIBE`, `PSUBSCRIBE`, `PUNSUBSCRIBE`, `PUBLISH` |
 | Server/replication | `DBSIZE`, `FLUSHDB`, `FLUSHALL`, `SAVE`, `BGSAVE`, `LASTSAVE`, `ROLE`, `REPLICAOF`, `SLAVEOF`, `INFO`, `CONFIG`, `COMMAND`, `CLIENT`, `LATENCY`, `SLOWLOG`, `DEBUG`, `WAIT` |
+| Cluster | `CLUSTER` (`INFO`, `NODES`, `SLOTS`, `SHARDS`, `KEYSLOT`, `MYID`, `COUNTKEYSINSLOT`, `GETKEYSINSLOT`), `CLUSTERX` (`VERSION`, `SETNODEID`, `SETNODES`, `SETSLOT`, `MIGRATE`), `ASKING`, `READONLY`, `READWRITE` |
 
 Compatibility notes:
 
@@ -188,6 +190,14 @@ All settings are read from environment variables at startup.
 | `KVNS_TLS_KEY` | *(unset)* | Path to PEM private key to enable TLS (requires `KVNS_TLS_CERT`) |
 | `KVNS_REPLICAOF` | *(unset)* | Start as an async replica of `host:port` (equivalent to running `REPLICAOF host port` on startup) |
 | `KVNS_REPLICA_AUTH` | *(unset)* | Password used by a replica to authenticate with its primary (falls back to `KVNS_REQUIREPASS`) |
+| `KVNS_CLUSTER_ENABLED` | `false` | Enable Redis Cluster slot sharding (16,384 CRC16 hash slots, `-MOVED`/`-ASK`/`-CROSSSLOT` routing) |
+| `KVNS_CLUSTER_NODE_ID` | *(auto)* | Stable cluster node identifier (defaults to a generated hex ID) |
+| `KVNS_CLUSTER_ANNOUNCE_IP` | `KVNS_HOST` | Hostname or IP advertised to clients in `CLUSTER SLOTS`/`NODES` and redirects |
+| `KVNS_CLUSTER_ANNOUNCE_PORT` | `KVNS_PORT` | Port advertised to clients in `CLUSTER SLOTS`/`NODES` and redirects |
+| `KVNS_MIGRATION_BATCH_KEYS` | `128` | Number of keys transferred per `KVNS.IMPORT_BATCH` during online slot migration |
+| `KVNS_MIGRATION_RATE_LIMIT_BYTES` | `0` | Optional per-second byte cap for background slot migration (`0` disables throttling) |
+| `KVNS_INTERNODE_TLS` | `false` | Enable TLS for inter-node replication (`KVNS.SYNC`) and slot migration connections |
+| `KVNS_INTERNODE_CA_CERT` | *(unset)* | Path to PEM CA certificate bundle used to verify peer nodes when `KVNS_INTERNODE_TLS=true` |
 
 Examples:
 
@@ -273,7 +283,7 @@ kvns exposes Prometheus metrics and Kubernetes health probes on `http://<KVNS_ME
 
 - `GET /metrics`: Prometheus scrape endpoint
 - `GET /healthz`: Liveness probe (`200 OK`)
-- `GET /readyz`: Readiness probe (`200 OK` once recovery finishes and the RESP listener is bound; `503 Service Unavailable` during startup recovery and shutdown draining)
+- `GET /readyz`: Readiness probe (`200 OK` once recovery finishes, the RESP listener is bound, and cluster topology is healthy when cluster mode is enabled; `503 Service Unavailable` during startup recovery, uninitialized cluster state, and shutdown draining)
 
 | Metric | Type | Labels | Description |
 | --- | --- | --- | --- |
@@ -307,8 +317,107 @@ kvns exposes Prometheus metrics and Kubernetes health probes on `http://<KVNS_ME
 | `kvns_pubsub_messages_total` | Counter | `status` | Pub/sub messages (`delivered` or `dropped`) |
 | `kvns_replication_offset` | Gauge | - | Current monotonic replication offset |
 | `kvns_replication_connected` | Gauge | - | Whether this replica is currently connected to its primary (`1` or `0`) |
+| `kvns_replication_replicas_connected` | Gauge | - | Number of active replicas currently syncing from this primary |
+| `kvns_replication_lag_ops` | Gauge | `replica_id` | Replication lag in operations per connected replica |
+| `kvns_replication_backlog_bytes` | Gauge | - | Approximate memory size of the primary replication backlog in bytes |
+| `kvns_replication_full_syncs_total` | Counter | - | Total full snapshot syncs served to replicas |
+| `kvns_cluster_state` | Gauge | - | Cluster health state (`1` = ok, `0` = fail) |
+| `kvns_cluster_topology_epoch` | Gauge | - | Current cluster topology version epoch |
+| `kvns_cluster_slots_assigned` | Gauge | - | Total hash slots assigned across the cluster (out of 16,384) |
+| `kvns_cluster_slots_owned` | Gauge | - | Hash slots owned by this node |
+| `kvns_cluster_nodes_total` | Gauge | `role` | Number of known cluster nodes (`primary` or `replica`) |
+| `kvns_cluster_redirects_total` | Counter | `type` | Cluster redirects and slot errors (`moved`, `ask`, `crossslot`) |
+| `kvns_cluster_slot_migrations_active` | Gauge | - | Number of in-flight slot migrations |
+| `kvns_cluster_slot_migrations_total` | Counter | `direction`, `result` | Completed slot migrations (`out`/`in`, `ok`/`error`) |
+| `kvns_cluster_slot_migration_keys_total` | Counter | `direction` | Keys transferred during slot migrations (`out`/`in`) |
+| `kvns_cluster_slot_migration_bytes_total` | Counter | `direction` | Bytes transferred during slot migrations (`out`/`in`) |
+| `kvns_cluster_slot_migration_duration_seconds` | Histogram | `direction` | Individual slot migration duration in seconds (`out`/`in`) |
 
 Per-namespace gauges are created on first write and are set to `0` when the last key in a namespace is removed.
+
+## Cluster Mode and Rebalancing
+
+### Local 3-node cluster with Docker Compose or Podman Compose
+
+Stand up a 3-node sharded cluster locally with `docker-compose.cluster.yaml`:
+
+```sh
+# Podman Compose
+make cluster-up
+
+# Or Docker Compose
+docker compose -f docker-compose.cluster.yaml up -d --build
+```
+
+This starts three primary nodes (`node1` on `6481`, `node2` on `6482`, `node3` on `6483`, with Prometheus/probes on `9091`, `9092`, `9093`) and runs a one-shot `kvns-cluster-init` container that waits for all nodes and assigns the 16,384 hash slots evenly across them. Connect with any Redis Cluster client:
+
+```sh
+redis-cli -c -p 6481 CLUSTER INFO
+redis-cli -c -p 6481 SET app/hello world
+```
+
+Tear down the cluster:
+
+```sh
+make cluster-down
+```
+
+### Kubernetes (Helm)
+
+The chart in `charts/kvns` supports both `standalone` and `cluster` modes:
+
+```sh
+# Standalone deployment
+helm install kvns ./charts/kvns --namespace cache --create-namespace
+
+# 3-node sharded cluster with automatic slot initialization
+helm install kvns ./charts/kvns --namespace cache --create-namespace \
+  --set mode=cluster \
+  --set cluster.nodes=3
+
+# Cluster with auth, TLS, inter-node TLS, and Prometheus ServiceMonitor
+helm install kvns ./charts/kvns --namespace cache --create-namespace \
+  --set mode=cluster \
+  --set auth.enabled=true \
+  --set auth.existingSecret=kvns-auth \
+  --set tls.enabled=true \
+  --set tls.existingSecret=kvns-tls \
+  --set tls.internodeTls=true \
+  --set metrics.serviceMonitor.enabled=true
+```
+
+### Manual setup and rebalancing
+
+Enable horizontal write sharding by starting each node with `KVNS_CLUSTER_ENABLED=true`, a unique `KVNS_CLUSTER_NODE_ID`, and its reachable `KVNS_CLUSTER_ANNOUNCE_IP` / `KVNS_CLUSTER_ANNOUNCE_PORT`.
+
+Assign the initial topology across all nodes with `CLUSTERX SETNODES`:
+
+```sh
+TOPO=$(cat <<'EOF'
+node1 127.0.0.1 6480 master - 0-8191
+node2 127.0.0.1 6481 master - 8192-16383
+node3 127.0.0.1 6482 slave node1
+node4 127.0.0.1 6483 slave node2
+EOF
+)
+for port in 6480 6481 6482 6483; do
+  redis-cli -p "$port" CLUSTERX SETNODES "$TOPO" 1
+done
+```
+
+Standard Redis Cluster clients (`redis-cli -c`, `redis-py`, `go-redis`, `ioredis`, `fred`) automatically discover the topology via `CLUSTER SLOTS` / `CLUSTER SHARDS` and follow `-MOVED` and `-ASK` redirects. Use `{hash-tag}` in keys (such as `tenant/{user:42}/profile` and `tenant/{user:42}/prefs`) to co-locate multi-key operations, `MULTI`/`EXEC` transactions, and Lua scripts on the same slot.
+
+To scale out after adding a new primary node to the topology, rebalance slots online with zero downtime:
+
+```sh
+kvns --rebalance --seed 127.0.0.1:6480
+```
+
+To drain all slots off a primary before removing it from the cluster:
+
+```sh
+kvns --rebalance --seed 127.0.0.1:6480 --drain node2
+```
 
 ## Quick smoke test
 

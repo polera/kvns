@@ -2,12 +2,14 @@
 
 .PHONY: help build release check checks audit tools test lint fmt fmt-check clean run bench benchmark \
 	podman-build podman-run podman-compose-up podman-compose-down podman-compose-logs \
+	cluster-up cluster-down cluster-logs helm-lint \
 	podman-login-ghcr podman-push-ghcr
 
 CARGO_ENV := (source "$$HOME/.cargo/env" || true) &&
 PODMAN ?= podman
 IMAGE ?= kvns:local
 COMPOSE_FILE ?= docker-compose.yaml
+CLUSTER_COMPOSE_FILE ?= docker-compose.cluster.yaml
 GHCR_IMAGE ?= ghcr.io/owner/repo
 GHCR_USER ?= $(GITHUB_ACTOR)
 TAG ?= latest
@@ -75,6 +77,19 @@ podman-compose-down: ## Stop services with podman compose
 
 podman-compose-logs: ## Follow logs from podman compose
 	$(PODMAN) compose -f $(COMPOSE_FILE) logs -f
+
+cluster-up: ## Start a local 3-node cluster with podman/docker compose
+	$(PODMAN) compose -f $(CLUSTER_COMPOSE_FILE) up -d --build
+
+cluster-down: ## Stop the local 3-node cluster
+	$(PODMAN) compose -f $(CLUSTER_COMPOSE_FILE) down
+
+cluster-logs: ## Follow logs from the local 3-node cluster
+	$(PODMAN) compose -f $(CLUSTER_COMPOSE_FILE) logs -f
+
+helm-lint: ## Lint the Helm chart in standalone and cluster modes
+	helm lint charts/kvns
+	helm lint charts/kvns --set mode=cluster
 
 podman-login-ghcr: ## Log in to GHCR
 	@test -n "$$GHCR_USER" || (echo "GHCR_USER is required" && exit 1)
