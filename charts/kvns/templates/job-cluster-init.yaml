@@ -40,6 +40,10 @@ spec:
             - --cluster-init
             - --nodes
             - {{ include "kvns.clusterNodesArg" . | quote }}
+            {{- if gt (int .Values.cluster.replicasPerShard) 0 }}
+            - --replicas-per-shard
+            - {{ .Values.cluster.replicasPerShard | quote }}
+            {{- end }}
           env:
             {{- if .Values.auth.enabled }}
             - name: KVNS_REQUIREPASS

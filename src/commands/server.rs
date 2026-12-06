@@ -210,15 +210,41 @@ pub(super) async fn cmd_info(
         ns.len()
     };
 
+    let repl = store.replication();
+    let repl_section = match repl.role() {
+        RoleInfo::Master { offset } => format!(
+            "# Replication\r\nrole:master\r\nconnected_slaves:{}\r\nmaster_replid:{}\r\nmaster_repl_offset:{}\r\nrepl_backlog_bytes:{}\r\nrepl_backlog_ops:{}\r\n",
+            repl.connected_replicas_count(),
+            repl.repl_id(),
+            offset,
+            repl.backlog_bytes(),
+            repl.backlog_ops(),
+        ),
+        RoleInfo::Replica {
+            host,
+            port,
+            connected,
+            offset,
+        } => format!(
+            "# Replication\r\nrole:slave\r\nmaster_host:{}\r\nmaster_port:{}\r\nmaster_link_status:{}\r\nslave_repl_offset:{}\r\n",
+            host,
+            port,
+            if connected { "up" } else { "down" },
+            offset,
+        ),
+    };
+
     let info = format!(
         "# Server\r\nkvns_version:{}\r\nredis_version:7.0.0\r\nproto:{}\r\n\
          # Memory\r\nused_memory:{}\r\n\
-         # Keyspace\r\ntotal_keys:{}\r\nnamespaces:{}\r\n",
+         # Keyspace\r\ntotal_keys:{}\r\nnamespaces:{}\r\n\
+         {}",
         env!("CARGO_PKG_VERSION"),
         conn.resp_version,
         used,
         total_keys,
-        namespaces
+        namespaces,
+        repl_section,
     );
 
     if conn.resp_version >= 3 {
@@ -475,9 +501,30 @@ pub(super) async fn cmd_replicaof(
     resp_ok()
 }
 
-fn encode_delta_reply(offset: u64, ops: &[ReplicationOp]) -> std::borrow::Cow<'static, [u8]> {
+fn encode_full_reply(
+    offset: u64,
+    snap_bytes: &[u8],
+    repl_id: &str,
+) -> std::borrow::Cow<'static, [u8]> {
     let mut out = Vec::new();
-    append_array_header(&mut out, 3);
+    append_array_header(&mut out, 4);
+    append_bulk(&mut out, b"FULL");
+    append_bulk(&mut out, offset.to_string().as_bytes());
+    append_bulk(&mut out, snap_bytes);
+    append_bulk(&mut out, repl_id.as_bytes());
+    std::borrow::Cow::Owned(out)
+}
+
+fn encode_delta_reply(
+    offset: u64,
+    ops: &[ReplicationOp],
+    repl_id: &str,
+) -> std::borrow::Cow<'static, [u8]> {
+    if !ops.is_empty() {
+        metrics::counter!("kvns_replication_partial_syncs_total").increment(1);
+    }
+    let mut out = Vec::new();
+    append_array_header(&mut out, 4);
     append_bulk(&mut out, b"DELTA");
     append_bulk(&mut out, offset.to_string().as_bytes());
     append_array_header(&mut out, ops.len());
@@ -507,6 +554,7 @@ fn encode_delta_reply(offset: u64, ops: &[ReplicationOp]) -> std::borrow::Cow<'s
             }
         }
     }
+    append_bulk(&mut out, repl_id.as_bytes());
     std::borrow::Cow::Owned(out)
 }
 
@@ -518,7 +566,7 @@ pub(super) async fn cmd_kvns_sync(
     if conn.pinned_namespace.is_some() {
         return resp_err_noperm();
     }
-    if args.len() < 2 || args.len() > 3 {
+    if args.len() < 2 || args.len() > 4 {
         return wrong_args(&args[0]);
     }
     let since_offset: u64 = match std::str::from_utf8(&args[1])
@@ -537,24 +585,28 @@ pub(super) async fn cmd_kvns_sync(
             repl.record_replica_ack(&replica_id, since_offset);
         }
     }
+    let client_repl_id = args
+        .get(3)
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .filter(|s| !s.is_empty());
 
-    if since_offset == 0 {
+    let full_sync = || async {
         metrics::counter!("kvns_replication_full_syncs_total").increment(1);
-        let (offset, snap_bytes) = {
+        let (offset, repl_id, snap_bytes) = {
             let _guard = store.enter_command().await;
             let offset = repl.current_offset();
+            let repl_id = repl.repl_id();
             let snap = store.snapshot_entries();
             match encode_snapshot(&snap) {
-                Ok(b) => (offset, b),
+                Ok(b) => (offset, repl_id, b),
                 Err(e) => return resp_err(&format!("snapshot encode failed: {e}")),
             }
         };
-        let mut out = Vec::new();
-        append_array_header(&mut out, 3);
-        append_bulk(&mut out, b"FULL");
-        append_bulk(&mut out, offset.to_string().as_bytes());
-        append_bulk(&mut out, &snap_bytes);
-        return std::borrow::Cow::Owned(out);
+        encode_full_reply(offset, &snap_bytes, &repl_id)
+    };
+
+    if since_offset == 0 {
+        return full_sync().await;
     }
 
     let notify = repl.notify();
@@ -562,46 +614,16 @@ pub(super) async fn cmd_kvns_sync(
     tokio::pin!(notified);
     notified.as_mut().enable();
 
-    match repl.delta_since(since_offset) {
-        None => {
-            let (offset, snap_bytes) = {
-                let _guard = store.enter_command().await;
-                let offset = repl.current_offset();
-                let snap = store.snapshot_entries();
-                match encode_snapshot(&snap) {
-                    Ok(b) => (offset, b),
-                    Err(e) => return resp_err(&format!("snapshot encode failed: {e}")),
-                }
-            };
-            let mut out = Vec::new();
-            append_array_header(&mut out, 3);
-            append_bulk(&mut out, b"FULL");
-            append_bulk(&mut out, offset.to_string().as_bytes());
-            append_bulk(&mut out, &snap_bytes);
-            std::borrow::Cow::Owned(out)
+    match repl.delta_since(since_offset, client_repl_id) {
+        None => full_sync().await,
+        Some((offset, repl_id, ops)) if !ops.is_empty() => {
+            encode_delta_reply(offset, &ops, &repl_id)
         }
-        Some((offset, ops)) if !ops.is_empty() => encode_delta_reply(offset, &ops),
         Some(_) => {
             let _ = tokio::time::timeout(Duration::from_millis(250), notified).await;
-            match repl.delta_since(since_offset) {
-                Some((offset, ops)) => encode_delta_reply(offset, &ops),
-                None => {
-                    let (offset, snap_bytes) = {
-                        let _guard = store.enter_command().await;
-                        let offset = repl.current_offset();
-                        let snap = store.snapshot_entries();
-                        match encode_snapshot(&snap) {
-                            Ok(b) => (offset, b),
-                            Err(e) => return resp_err(&format!("snapshot encode failed: {e}")),
-                        }
-                    };
-                    let mut out = Vec::new();
-                    append_array_header(&mut out, 3);
-                    append_bulk(&mut out, b"FULL");
-                    append_bulk(&mut out, offset.to_string().as_bytes());
-                    append_bulk(&mut out, &snap_bytes);
-                    std::borrow::Cow::Owned(out)
-                }
+            match repl.delta_since(since_offset, client_repl_id) {
+                Some((offset, repl_id, ops)) => encode_delta_reply(offset, &ops, &repl_id),
+                None => full_sync().await,
             }
         }
     }

@@ -110,16 +110,29 @@ jobs:
           #!/usr/bin/env bash
           set -euo pipefail
 
-          # rustc adds this GNU ld workaround for AArch64, but Zig's linker does
-          # not recognize it. Drop only that flag and preserve every other arg.
+          # rustc adds -Wl,--fix-cortex-a53-843419 for AArch64 and cc-rs passes
+          # --target=<rust-triple> when cross-compiling; Zig expects its own
+          # -target <arch>-<os>-<abi> flag instead.
           args=()
+          skip_next=0
           for arg in "$@"; do
-            if [[ "$arg" != "-Wl,--fix-cortex-a53-843419" ]]; then
-              args+=("$arg")
+            if [[ "$skip_next" -eq 1 ]]; then
+              skip_next=0
+              continue
             fi
+            case "$arg" in
+              -Wl,--fix-cortex-a53-843419|--target=*)
+                ;;
+              -target|--target)
+                skip_next=1
+                ;;
+              *)
+                args+=("$arg")
+                ;;
+            esac
           done
 
-          "${GITHUB_WORKSPACE}/zig/zig" cc -target "${{ matrix.zig_target }}" "${args[@]}"
+          exec "${GITHUB_WORKSPACE}/zig/zig" cc -target "${{ matrix.zig_target }}" "${args[@]}"
           EOF
           cat > "$AR_SCRIPT" <<'EOF'
           #!/usr/bin/env bash

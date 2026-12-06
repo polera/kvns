@@ -85,3 +85,18 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 {{- join "," $nodes -}}
 {{- end }}
+
+{{- define "kvns.controllerSeedsArg" -}}
+{{- $full := include "kvns.fullname" . -}}
+{{- $headless := include "kvns.headlessServiceName" . -}}
+{{- $ns := .Release.Namespace -}}
+{{- $domain := .Values.clusterDomain -}}
+{{- $port := .Values.config.port -}}
+{{- $seeds := list -}}
+{{- range $i := until (int .Values.cluster.nodes) -}}
+{{- $pod := printf "%s-%d" $full $i -}}
+{{- $host := printf "%s.%s.%s.svc.%s" $pod $headless $ns $domain -}}
+{{- $seeds = append $seeds (printf "%s:%v" $host $port) -}}
+{{- end -}}
+{{- join "," $seeds -}}
+{{- end }}
