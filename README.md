@@ -190,6 +190,8 @@ All settings are read from environment variables at startup.
 | `KVNS_TLS_KEY` | *(unset)* | Path to PEM private key to enable TLS (requires `KVNS_TLS_CERT`) |
 | `KVNS_REPLICAOF` | *(unset)* | Start as an async replica of `host:port` (equivalent to running `REPLICAOF host port` on startup) |
 | `KVNS_REPLICA_AUTH` | *(unset)* | Password used by a replica to authenticate with its primary (falls back to `KVNS_REQUIREPASS`) |
+| `KVNS_REPL_BACKLOG_MAX_BYTES` | `67108864` | Maximum memory size of the primary replication backlog in bytes (`0` disables the byte cap) |
+| `KVNS_REPL_BACKLOG_MAX_OPS` | `500000` | Maximum number of operations retained in the primary replication backlog |
 | `KVNS_CLUSTER_ENABLED` | `false` | Enable Redis Cluster slot sharding (16,384 CRC16 hash slots, `-MOVED`/`-ASK`/`-CROSSSLOT` routing) |
 | `KVNS_CLUSTER_NODE_ID` | *(auto)* | Stable cluster node identifier (defaults to a generated hex ID) |
 | `KVNS_CLUSTER_ANNOUNCE_IP` | `KVNS_HOST` | Hostname or IP advertised to clients in `CLUSTER SLOTS`/`NODES` and redirects |
@@ -198,6 +200,10 @@ All settings are read from environment variables at startup.
 | `KVNS_MIGRATION_RATE_LIMIT_BYTES` | `0` | Optional per-second byte cap for background slot migration (`0` disables throttling) |
 | `KVNS_INTERNODE_TLS` | `false` | Enable TLS for inter-node replication (`KVNS.SYNC`) and slot migration connections |
 | `KVNS_INTERNODE_CA_CERT` | *(unset)* | Path to PEM CA certificate bundle used to verify peer nodes when `KVNS_INTERNODE_TLS=true` |
+| `KVNS_CONTROLLER_POLL_INTERVAL_MS` | `1000` | Health probe interval in milliseconds for `kvns --controller` |
+| `KVNS_CONTROLLER_PROBE_TIMEOUT_MS` | `1000` | Per-node probe timeout in milliseconds for `kvns --controller` |
+| `KVNS_CONTROLLER_FAILOVER_THRESHOLD` | `3` | Consecutive failed probes before `kvns --controller` promotes a primary's highest-offset replica |
+| `KVNS_CONTROLLER_AUTO_REBALANCE` | `false` | Automatically rebalance slots onto newly added 0-slot primaries in `kvns --controller` |
 
 Examples:
 
@@ -320,7 +326,9 @@ kvns exposes Prometheus metrics and Kubernetes health probes on `http://<KVNS_ME
 | `kvns_replication_replicas_connected` | Gauge | - | Number of active replicas currently syncing from this primary |
 | `kvns_replication_lag_ops` | Gauge | `replica_id` | Replication lag in operations per connected replica |
 | `kvns_replication_backlog_bytes` | Gauge | - | Approximate memory size of the primary replication backlog in bytes |
+| `kvns_replication_backlog_ops` | Gauge | - | Number of operations currently retained in the primary replication backlog |
 | `kvns_replication_full_syncs_total` | Counter | - | Total full snapshot syncs served to replicas |
+| `kvns_replication_partial_syncs_total` | Counter | - | Total partial delta sync batches served to replicas |
 | `kvns_cluster_state` | Gauge | - | Cluster health state (`1` = ok, `0` = fail) |
 | `kvns_cluster_topology_epoch` | Gauge | - | Current cluster topology version epoch |
 | `kvns_cluster_slots_assigned` | Gauge | - | Total hash slots assigned across the cluster (out of 16,384) |
@@ -332,6 +340,11 @@ kvns exposes Prometheus metrics and Kubernetes health probes on `http://<KVNS_ME
 | `kvns_cluster_slot_migration_keys_total` | Counter | `direction` | Keys transferred during slot migrations (`out`/`in`) |
 | `kvns_cluster_slot_migration_bytes_total` | Counter | `direction` | Bytes transferred during slot migrations (`out`/`in`) |
 | `kvns_cluster_slot_migration_duration_seconds` | Histogram | `direction` | Individual slot migration duration in seconds (`out`/`in`) |
+| `kvns_controller_nodes_healthy` | Gauge | - | Cluster nodes responding to `kvns --controller` health probes |
+| `kvns_controller_nodes_unhealthy` | Gauge | - | Cluster nodes failing `kvns --controller` health probes |
+| `kvns_controller_failovers_total` | Counter | `result` | Automatic failover attempts (`ok`, `error`, or `skipped`) |
+| `kvns_controller_topology_reconciles_total` | Counter | - | Stale nodes reconciled with authoritative cluster topology |
+| `kvns_controller_probe_duration_seconds` | Histogram | - | Duration of a full controller probe cycle in seconds |
 
 Per-namespace gauges are created on first write and are set to `0` when the last key in a namespace is removed.
 
@@ -374,6 +387,13 @@ helm install kvns ./charts/kvns --namespace cache --create-namespace
 helm install kvns ./charts/kvns --namespace cache --create-namespace \
   --set mode=cluster \
   --set cluster.nodes=3
+
+# 6-node HA cluster (3 primaries + 3 replicas) with automatic failover controller
+helm install kvns ./charts/kvns --namespace cache --create-namespace \
+  --set mode=cluster \
+  --set cluster.nodes=6 \
+  --set cluster.replicasPerShard=1 \
+  --set controller.enabled=true
 
 # Cluster with auth, TLS, inter-node TLS, and Prometheus ServiceMonitor
 helm install kvns ./charts/kvns --namespace cache --create-namespace \
@@ -418,6 +438,14 @@ To drain all slots off a primary before removing it from the cluster:
 ```sh
 kvns --rebalance --seed 127.0.0.1:6480 --drain node2
 ```
+
+To run the automated failover and topology reconciliation controller:
+
+```sh
+kvns --controller --seeds 127.0.0.1:6480,127.0.0.1:6481,127.0.0.1:6482
+```
+
+The controller monitors cluster health, automatically promotes the highest-offset healthy replica when a primary fails `KVNS_CONTROLLER_FAILOVER_THRESHOLD` consecutive probes, reconciles recovered primaries back as replicas without split-brain, and exposes `/healthz`, `/readyz`, and `/metrics` on `KVNS_METRICS_PORT`.
 
 ## Quick smoke test
 

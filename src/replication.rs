@@ -9,12 +9,31 @@ use parking_lot::{Mutex, RwLock};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, ReadHalf};
 use tokio::sync::{Notify, watch};
 
+use crate::config::{DEFAULT_REPL_BACKLOG_MAX_BYTES, DEFAULT_REPL_BACKLOG_MAX_OPS};
 use crate::persist::{decode_entry, decode_snapshot, encode_entry};
 use crate::store::{Entry, Store};
 use crate::tls::{InterNodeStream, connect_internode};
 
-const MAX_BACKLOG_OPS: usize = 50_000;
 const REPLICA_ACK_TTL: Duration = Duration::from_secs(30);
+static REPL_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn generate_repl_id() -> String {
+    use sha1::{Digest, Sha1};
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let pid = std::process::id();
+    let seq = REPL_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut hasher = Sha1::new();
+    hasher.update(format!("kvns-repl-{pid}-{nanos}-{seq}"));
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(32);
+    for b in &digest[..16] {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
 
 #[derive(Clone, Debug)]
 pub enum ReplicationOp {
@@ -59,9 +78,12 @@ pub enum RoleInfo {
 
 pub struct ReplicationState {
     offset: AtomicU64,
+    repl_id: RwLock<String>,
     has_subscribers: AtomicBool,
     backlog: Mutex<VecDeque<(u64, ReplicationOp)>>,
     backlog_bytes: AtomicUsize,
+    backlog_max_bytes: AtomicUsize,
+    backlog_max_ops: AtomicUsize,
     notify: Arc<Notify>,
     ack_notify: Arc<Notify>,
     replica_acks: Mutex<HashMap<String, (u64, Instant)>>,
@@ -81,9 +103,12 @@ impl ReplicationState {
     pub fn new() -> Self {
         Self {
             offset: AtomicU64::new(0),
+            repl_id: RwLock::new(generate_repl_id()),
             has_subscribers: AtomicBool::new(false),
             backlog: Mutex::new(VecDeque::new()),
             backlog_bytes: AtomicUsize::new(0),
+            backlog_max_bytes: AtomicUsize::new(DEFAULT_REPL_BACKLOG_MAX_BYTES),
+            backlog_max_ops: AtomicUsize::new(DEFAULT_REPL_BACKLOG_MAX_OPS),
             notify: Arc::new(Notify::new()),
             ack_notify: Arc::new(Notify::new()),
             replica_acks: Mutex::new(HashMap::new()),
@@ -92,6 +117,31 @@ impl ReplicationState {
             last_save_unix: AtomicU64::new(0),
             backup_path: RwLock::new(None),
         }
+    }
+
+    pub fn configure_backlog(&self, max_bytes: usize, max_ops: usize) {
+        self.backlog_max_bytes.store(max_bytes, Ordering::Relaxed);
+        self.backlog_max_ops
+            .store(max_ops.max(1), Ordering::Relaxed);
+    }
+
+    pub fn repl_id(&self) -> String {
+        self.repl_id.read().clone()
+    }
+
+    pub fn backlog_bytes(&self) -> usize {
+        self.backlog_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn backlog_ops(&self) -> usize {
+        self.backlog.lock().len()
+    }
+
+    pub fn connected_replicas_count(&self) -> usize {
+        let now = Instant::now();
+        let mut acks = self.replica_acks.lock();
+        acks.retain(|_, (_, ts)| now.duration_since(*ts) <= REPLICA_ACK_TTL);
+        acks.len()
     }
 
     pub fn set_backup_path(&self, path: Option<PathBuf>) {
@@ -184,22 +234,24 @@ impl ReplicationState {
 
     fn push_op(&self, offset: u64, op: ReplicationOp) {
         let added = op.approx_bytes();
+        let max_bytes = self.backlog_max_bytes.load(Ordering::Relaxed);
+        let max_ops = self.backlog_max_ops.load(Ordering::Relaxed).max(1);
         let mut q = self.backlog.lock();
-        let mut removed = 0usize;
-        if q.len() >= MAX_BACKLOG_OPS
-            && let Some((_, old)) = q.pop_front()
-        {
-            removed = old.approx_bytes();
-        }
         q.push_back((offset, op));
-        drop(q);
-        let cur = self
+        let mut cur = self
             .backlog_bytes
             .load(Ordering::Relaxed)
-            .saturating_sub(removed)
             .saturating_add(added);
+        while q.len() > 1 && (q.len() > max_ops || (max_bytes > 0 && cur > max_bytes)) {
+            if let Some((_, old)) = q.pop_front() {
+                cur = cur.saturating_sub(old.approx_bytes());
+            }
+        }
+        let ops_len = q.len();
         self.backlog_bytes.store(cur, Ordering::Relaxed);
+        drop(q);
         metrics::gauge!("kvns_replication_backlog_bytes").set(cur as f64);
+        metrics::gauge!("kvns_replication_backlog_ops").set(ops_len as f64);
         self.notify.notify_waiters();
     }
 
@@ -255,10 +307,21 @@ impl ReplicationState {
         }
     }
 
-    pub fn delta_since(&self, since_offset: u64) -> Option<(u64, Vec<ReplicationOp>)> {
+    pub fn delta_since(
+        &self,
+        since_offset: u64,
+        client_repl_id: Option<&str>,
+    ) -> Option<(u64, String, Vec<ReplicationOp>)> {
+        let current_repl_id = self.repl_id.read().clone();
+        if let Some(cid) = client_repl_id
+            && !cid.is_empty()
+            && cid != current_repl_id
+        {
+            return None;
+        }
         let current = self.current_offset();
         if since_offset == current {
-            return Some((current, Vec::new()));
+            return Some((current, current_repl_id, Vec::new()));
         }
         if since_offset > current {
             return None;
@@ -274,16 +337,24 @@ impl ReplicationState {
             .map(|(_, op)| op.clone())
             .collect();
         let last_offset = q.back().map(|(o, _)| *o).unwrap_or(current);
-        Some((last_offset, ops))
+        Some((last_offset, current_repl_id, ops))
     }
 
     pub fn promote_to_master(&self) {
         if let Some(tx) = self.cancel_tx.lock().take() {
             let _ = tx.send(true);
         }
+        *self.repl_id.write() = generate_repl_id();
+        {
+            let mut q = self.backlog.lock();
+            q.clear();
+            self.backlog_bytes.store(0, Ordering::Relaxed);
+        }
         let off = self.current_offset();
         *self.role.write() = RoleInfo::Master { offset: off };
         metrics::gauge!("kvns_replication_connected").set(0.0);
+        metrics::gauge!("kvns_replication_backlog_bytes").set(0.0);
+        metrics::gauge!("kvns_replication_backlog_ops").set(0.0);
     }
 
     pub fn set_replica_of(&self, store: Store, host: String, port: u16, auth: Option<String>) {
@@ -407,6 +478,7 @@ async fn run_replica_loop(
     mut cancel_rx: watch::Receiver<bool>,
 ) {
     let mut offset: u64 = 0;
+    let mut repl_id = String::new();
     let addr = format!("{host}:{port}");
 
     loop {
@@ -458,8 +530,16 @@ async fn run_replica_loop(
             }
             let off_str = offset.to_string();
             let replica_id = store.cluster().node_id();
-            let sync_cmd =
-                encode_resp_cmd(&[b"KVNS.SYNC", off_str.as_bytes(), replica_id.as_bytes()]);
+            let sync_cmd = if repl_id.is_empty() {
+                encode_resp_cmd(&[b"KVNS.SYNC", off_str.as_bytes(), replica_id.as_bytes()])
+            } else {
+                encode_resp_cmd(&[
+                    b"KVNS.SYNC",
+                    off_str.as_bytes(),
+                    replica_id.as_bytes(),
+                    repl_id.as_bytes(),
+                ])
+            };
             if write_half.write_all(&sync_cmd).await.is_err() {
                 break;
             }
@@ -486,6 +566,10 @@ async fn run_replica_loop(
             else {
                 break;
             };
+            let reply_repl_id = items.get(3).and_then(|v| match v {
+                RespVal::Bulk(Some(b)) => std::str::from_utf8(b).ok().map(str::to_owned),
+                _ => None,
+            });
 
             if kind == b"FULL" {
                 let RespVal::Bulk(Some(snap_bytes)) = &items[2] else {
@@ -494,6 +578,9 @@ async fn run_replica_loop(
                 if let Ok(entries) = decode_snapshot(snap_bytes) {
                     store.replace_all_from_replication(entries);
                     offset = new_off;
+                    if let Some(id) = reply_repl_id {
+                        repl_id = id;
+                    }
                     store.replication().set_replica_connected(true, offset);
                 }
             } else if kind == b"DELTA" {
@@ -543,6 +630,9 @@ async fn run_replica_loop(
                     }
                 }
                 offset = new_off;
+                if let Some(id) = reply_repl_id {
+                    repl_id = id;
+                }
                 store.replication().set_replica_connected(true, offset);
             }
         }
@@ -552,5 +642,68 @@ async fn run_replica_loop(
             _ = tokio::time::sleep(Duration::from_millis(500)) => {}
             _ = cancel_rx.changed() => break,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backlog_evicts_by_op_limit() {
+        let repl = ReplicationState::new();
+        repl.enable_backlog();
+        repl.configure_backlog(0, 3);
+        let id = repl.repl_id();
+
+        for i in 0..5 {
+            let entry = Entry::new(format!("val-{i}").into_bytes(), None);
+            repl.record_put("default", &format!("k{i}"), &entry);
+        }
+
+        assert_eq!(repl.backlog_ops(), 3);
+        assert!(repl.delta_since(1, Some(&id)).is_none());
+        let (last_off, returned_id, ops) = repl.delta_since(2, Some(&id)).expect("delta available");
+        assert_eq!(last_off, 5);
+        assert_eq!(returned_id, id);
+        assert_eq!(ops.len(), 3);
+    }
+
+    #[test]
+    fn backlog_evicts_by_byte_limit_preserving_latest() {
+        let repl = ReplicationState::new();
+        repl.enable_backlog();
+        repl.configure_backlog(256, 100);
+        let id = repl.repl_id();
+
+        for i in 0..5 {
+            let entry = Entry::new(vec![b'x'; 200], None);
+            repl.record_put("default", &format!("k{i}"), &entry);
+        }
+
+        assert_eq!(repl.backlog_ops(), 1);
+        assert!(repl.delta_since(3, Some(&id)).is_none());
+        let (last_off, _, ops) = repl.delta_since(4, Some(&id)).expect("latest op retained");
+        assert_eq!(last_off, 5);
+        assert_eq!(ops.len(), 1);
+    }
+
+    #[test]
+    fn repl_id_mismatch_forces_full_sync_and_promote_rotates_id() {
+        let repl = ReplicationState::new();
+        repl.enable_backlog();
+        let initial_id = repl.repl_id();
+        let entry = Entry::new(b"hello".to_vec(), None);
+        repl.record_put("default", "k1", &entry);
+
+        assert!(repl.delta_since(0, Some(&initial_id)).is_some());
+        assert!(repl.delta_since(0, Some("wrong-timeline-id")).is_none());
+
+        repl.promote_to_master();
+        let rotated_id = repl.repl_id();
+        assert_ne!(initial_id, rotated_id);
+        assert_eq!(repl.backlog_ops(), 0);
+        assert_eq!(repl.backlog_bytes(), 0);
+        assert!(repl.delta_since(1, Some(&initial_id)).is_none());
     }
 }

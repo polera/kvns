@@ -45,6 +45,7 @@ standalone:
 
 cluster:
   nodes: 3
+  replicasPerShard: 0
   autoInit:
     enabled: true
     ttlSecondsAfterFinished: 300
@@ -52,6 +53,18 @@ cluster:
   migration:
     batchKeys: 128
     rateLimitBytes: 0
+
+controller:
+  enabled: false
+  pollIntervalMs: 1000
+  probeTimeoutMs: 1000
+  failoverThreshold: 3
+  autoRebalance: false
+  metricsPort: 9090
+  resources: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
 
 config:
   port: 6480
@@ -71,6 +84,8 @@ config:
   writeTimeout: 30
   shutdownDrainSecs: 15
   maxClients: 10000
+  replBacklogMaxBytes: 67108864
+  replBacklogMaxOps: 500000
   logLevel: info
   enableDebug: false
 

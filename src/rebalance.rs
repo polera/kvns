@@ -208,7 +208,7 @@ async fn connect_and_auth(
     Ok((reader, w))
 }
 
-fn parse_cluster_nodes_reply(raw: &str, epoch: u64) -> Result<ClusterTopology, String> {
+pub(crate) fn parse_cluster_nodes_reply(raw: &str, epoch: u64) -> Result<ClusterTopology, String> {
     let mut norm_lines = Vec::new();
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -317,15 +317,29 @@ pub struct ClusterInitNode {
 }
 
 pub fn build_initial_topology(nodes: &[ClusterInitNode]) -> Result<String, String> {
+    build_initial_topology_with_replicas(nodes, 0)
+}
+
+pub fn build_initial_topology_with_replicas(
+    nodes: &[ClusterInitNode],
+    replicas_per_shard: usize,
+) -> Result<String, String> {
     if nodes.is_empty() {
         return Err("at least one node is required".to_string());
     }
-    let count = nodes.len();
-    let base = CLUSTER_SLOTS / count;
-    let rem = CLUSTER_SLOTS % count;
+    let group_size = 1 + replicas_per_shard;
+    if !nodes.len().is_multiple_of(group_size) {
+        return Err(format!(
+            "node count {} must be a multiple of 1 + replicas_per_shard ({group_size})",
+            nodes.len()
+        ));
+    }
+    let num_primaries = nodes.len() / group_size;
+    let base = CLUSTER_SLOTS / num_primaries;
+    let rem = CLUSTER_SLOTS % num_primaries;
     let mut start = 0usize;
-    let mut lines = Vec::with_capacity(count);
-    for (idx, node) in nodes.iter().enumerate() {
+    let mut lines = Vec::with_capacity(nodes.len());
+    for (idx, node) in nodes[..num_primaries].iter().enumerate() {
         let span = base + usize::from(idx < rem);
         let end = start + span - 1;
         lines.push(format!(
@@ -334,6 +348,13 @@ pub fn build_initial_topology(nodes: &[ClusterInitNode]) -> Result<String, Strin
         ));
         start = end + 1;
     }
+    for (idx, node) in nodes[num_primaries..].iter().enumerate() {
+        let primary = &nodes[idx % num_primaries];
+        lines.push(format!(
+            "{} {} {} slave {}",
+            node.id, node.announce_host, node.port, primary.id
+        ));
+    }
     Ok(lines.join("\n"))
 }
 
@@ -341,7 +362,15 @@ pub async fn run_cluster_init(
     nodes: &[ClusterInitNode],
     auth: Option<&str>,
 ) -> Result<bool, String> {
-    let topo_str = build_initial_topology(nodes)?;
+    run_cluster_init_with_replicas(nodes, 0, auth).await
+}
+
+pub async fn run_cluster_init_with_replicas(
+    nodes: &[ClusterInitNode],
+    replicas_per_shard: usize,
+    auth: Option<&str>,
+) -> Result<bool, String> {
+    let topo_str = build_initial_topology_with_replicas(nodes, replicas_per_shard)?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
 
     for node in nodes {

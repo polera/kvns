@@ -13,6 +13,8 @@ pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
 pub const DEFAULT_WRITE_TIMEOUT_SECS: u64 = 30;
 pub const DEFAULT_SHUTDOWN_DRAIN_SECS: u64 = 15;
 pub const DEFAULT_ENABLE_DEBUG: bool = false;
+pub const DEFAULT_REPL_BACKLOG_MAX_BYTES: usize = 64 * 1024 * 1024;
+pub const DEFAULT_REPL_BACKLOG_MAX_OPS: usize = 500_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum EvictionPolicy {
@@ -170,6 +172,8 @@ pub struct Config {
     pub tls_key: Option<String>,
     pub replica_of: Option<(String, u16)>,
     pub replica_auth: Option<String>,
+    pub repl_backlog_max_bytes: usize,
+    pub repl_backlog_max_ops: usize,
     pub cluster_enabled: bool,
     pub cluster_node_id: Option<String>,
     pub cluster_announce_ip: Option<String>,
@@ -212,6 +216,8 @@ impl Default for Config {
             tls_key: None,
             replica_of: None,
             replica_auth: None,
+            repl_backlog_max_bytes: DEFAULT_REPL_BACKLOG_MAX_BYTES,
+            repl_backlog_max_ops: DEFAULT_REPL_BACKLOG_MAX_OPS,
             cluster_enabled: false,
             cluster_node_id: None,
             cluster_announce_ip: None,
@@ -314,6 +320,18 @@ impl Config {
             .ok()
             .filter(|s| !s.is_empty())
             .or_else(|| cfg.requirepass.clone());
+        if let Ok(raw) = std::env::var("KVNS_REPL_BACKLOG_MAX_BYTES") {
+            let trimmed = raw.trim();
+            if trimmed == "0" {
+                cfg.repl_backlog_max_bytes = 0;
+            } else if let Some(bytes) = Self::parse_byte_size(trimmed) {
+                cfg.repl_backlog_max_bytes = bytes;
+            }
+        }
+        cfg.repl_backlog_max_ops =
+            Self::env_parse("KVNS_REPL_BACKLOG_MAX_OPS", cfg.repl_backlog_max_ops, |v| {
+                *v > 0
+            });
         cfg.cluster_enabled = std::env::var("KVNS_CLUSTER_ENABLED")
             .ok()
             .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
@@ -521,6 +539,8 @@ impl Config {
             tls_key: defaults.tls_key,
             replica_of: defaults.replica_of,
             replica_auth: defaults.replica_auth,
+            repl_backlog_max_bytes: defaults.repl_backlog_max_bytes,
+            repl_backlog_max_ops: defaults.repl_backlog_max_ops,
             cluster_enabled: defaults.cluster_enabled,
             cluster_node_id: defaults.cluster_node_id,
             cluster_announce_ip: defaults.cluster_announce_ip,

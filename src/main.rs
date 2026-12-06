@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "linux")]
 use kvns::uring_server;
 use kvns::{
-    admin_http, auth, cold, commands, config, persist, pubsub, rebalance, resp, server, store, tls,
+    admin_http, auth, cold, commands, config, controller, persist, pubsub, rebalance, resp, server,
+    store, tls,
 };
 
 use metrics_exporter_prometheus::PrometheusBuilder;
@@ -98,6 +99,7 @@ fn maybe_run_cluster_init() {
     }
     let mut nodes_spec = String::new();
     let mut announce_ip: Option<String> = None;
+    let mut replicas_per_shard: usize = 0;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -110,6 +112,14 @@ fn maybe_run_cluster_init() {
                 if !val.is_empty() {
                     announce_ip = Some(val);
                 }
+                i += 2;
+            }
+            "--replicas-per-shard" if i + 1 < args.len() => {
+                let Ok(n) = args[i + 1].parse::<usize>() else {
+                    eprintln!("invalid --replicas-per-shard value: {}", args[i + 1]);
+                    std::process::exit(1);
+                };
+                replicas_per_shard = n;
                 i += 2;
             }
             _ => i += 1,
@@ -151,7 +161,11 @@ fn maybe_run_cluster_init() {
         .enable_all()
         .build()
         .expect("failed to build tokio runtime");
-    match rt.block_on(rebalance::run_cluster_init(&nodes, auth.as_deref())) {
+    match rt.block_on(rebalance::run_cluster_init_with_replicas(
+        &nodes,
+        replicas_per_shard,
+        auth.as_deref(),
+    )) {
         Ok(true) => {
             println!("cluster initialized across {} nodes", nodes.len());
             std::process::exit(0);
@@ -165,6 +179,142 @@ fn maybe_run_cluster_init() {
             std::process::exit(1);
         }
     }
+}
+
+fn maybe_run_controller() {
+    let args: Vec<String> = std::env::args().collect();
+    if !args.iter().any(|a| a == "--controller") {
+        return;
+    }
+    init_tracing();
+
+    let mut seeds_spec = std::env::var("KVNS_CONTROLLER_SEEDS").unwrap_or_default();
+    let mut i = 1;
+    while i < args.len() {
+        if args[i] == "--seeds" && i + 1 < args.len() {
+            seeds_spec = args[i + 1].clone();
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    let mut seeds = Vec::new();
+    for entry in seeds_spec
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let Some((h, p)) = entry.rsplit_once(':') else {
+            eprintln!("invalid --seeds entry (expected host:port): {entry}");
+            std::process::exit(1);
+        };
+        let Ok(port) = p.parse::<u16>() else {
+            eprintln!("invalid port in --seeds entry: {entry}");
+            std::process::exit(1);
+        };
+        seeds.push((h.to_string(), port));
+    }
+    if seeds.is_empty() {
+        eprintln!("--controller requires at least one seed via --seeds or KVNS_CONTROLLER_SEEDS");
+        std::process::exit(1);
+    }
+
+    let auth = std::env::var("KVNS_REPLICA_AUTH")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("KVNS_REQUIREPASS")
+                .ok()
+                .filter(|s| !s.is_empty())
+        });
+    let ctrl_cfg = controller::ControllerConfig::from_env(seeds, auth);
+    let metrics_host = std::env::var("KVNS_METRICS_HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
+    let metrics_port: u16 = std::env::var("KVNS_METRICS_PORT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(9090);
+    let metrics_addr: SocketAddr = format!("{metrics_host}:{metrics_port}")
+        .parse()
+        .expect("invalid metrics listen address");
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("failed to build tokio runtime");
+    rt.block_on(async move {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let ready = Arc::new(AtomicBool::new(false));
+        let cluster_ready = Arc::new(AtomicBool::new(true));
+        let handle = PrometheusBuilder::new()
+            .install_recorder()
+            .expect("failed to install Prometheus recorder");
+        metrics::describe_gauge!(
+            "kvns_controller_nodes_healthy",
+            "Number of cluster nodes responding to controller health probes"
+        );
+        metrics::describe_gauge!(
+            "kvns_controller_nodes_unhealthy",
+            "Number of cluster nodes failing controller health probes"
+        );
+        metrics::describe_counter!(
+            "kvns_controller_failovers_total",
+            "Total automatic failover attempts by result"
+        );
+        metrics::describe_counter!(
+            "kvns_controller_topology_reconciles_total",
+            "Total stale nodes reconciled with authoritative cluster topology"
+        );
+        metrics::describe_histogram!(
+            "kvns_controller_probe_duration_seconds",
+            "Duration of a full controller probe cycle in seconds"
+        );
+
+        let admin_ready = Arc::clone(&ready);
+        let admin_shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            if let Err(e) = admin_http::serve_admin_http(
+                metrics_addr,
+                handle,
+                admin_ready,
+                cluster_ready,
+                admin_shutdown,
+            )
+            .await
+            {
+                error!(error = %e, addr = %metrics_addr, "controller admin HTTP server failed");
+            }
+        });
+
+        let sig_tx = shutdown_tx.clone();
+        tokio::spawn(async move {
+            #[cfg(unix)]
+            {
+                use tokio::signal::unix::{SignalKind, signal};
+                let mut sigterm =
+                    signal(SignalKind::terminate()).expect("failed to register SIGTERM handler");
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => info!("controller received SIGINT"),
+                    _ = sigterm.recv() => info!("controller received SIGTERM"),
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+            let _ = sig_tx.send(true);
+        });
+
+        info!(
+            seeds = ?ctrl_cfg.seeds,
+            poll_ms = ctrl_cfg.poll_interval.as_millis() as u64,
+            failover_threshold = ctrl_cfg.failover_threshold,
+            auto_rebalance = ctrl_cfg.auto_rebalance,
+            "kvns controller started"
+        );
+        let mut ctrl = controller::Controller::new(ctrl_cfg);
+        ctrl.run(shutdown_rx, ready).await;
+    });
+    std::process::exit(0);
 }
 
 fn init_tracing() {
@@ -309,9 +459,17 @@ fn install_metrics(
         "kvns_replication_backlog_bytes",
         "Approximate memory size of the primary replication backlog in bytes"
     );
+    metrics::describe_gauge!(
+        "kvns_replication_backlog_ops",
+        "Number of operations currently retained in the primary replication backlog"
+    );
     metrics::describe_counter!(
         "kvns_replication_full_syncs_total",
         "Total full snapshot syncs served to replicas"
+    );
+    metrics::describe_counter!(
+        "kvns_replication_partial_syncs_total",
+        "Total partial delta sync batches served to replicas"
     );
     metrics::describe_gauge!(
         "kvns_cluster_state",
@@ -472,6 +630,9 @@ fn build_store(
             .map(|dir| PathBuf::from(dir).join("checkpoint.bin"))
     });
     store.replication().set_backup_path(backup_path);
+    store
+        .replication()
+        .configure_backlog(config.repl_backlog_max_bytes, config.repl_backlog_max_ops);
     if let Some((host, port)) = &config.replica_of {
         info!(host = %host, port = *port, "starting in replica mode");
         store.replication().set_replica_of(
@@ -612,6 +773,7 @@ fn main() {
     maybe_run_healthcheck();
     maybe_run_cluster_init();
     maybe_run_rebalance();
+    maybe_run_controller();
     init_tracing();
 
     let config = load_config();
@@ -973,7 +1135,7 @@ async fn main() {
     maybe_run_healthcheck();
     maybe_run_cluster_init();
     maybe_run_rebalance();
-    maybe_run_rebalance();
+    maybe_run_controller();
     init_tracing();
     let config = load_config();
     store::set_shared_values(config.shared_values);

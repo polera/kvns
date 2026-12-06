@@ -87,6 +87,10 @@ spec:
               value: {{ .Values.config.shutdownDrainSecs | quote }}
             - name: KVNS_MAX_CLIENTS
               value: {{ .Values.config.maxClients | quote }}
+            - name: KVNS_REPL_BACKLOG_MAX_BYTES
+              value: {{ int64 .Values.config.replBacklogMaxBytes | quote }}
+            - name: KVNS_REPL_BACKLOG_MAX_OPS
+              value: {{ int64 .Values.config.replBacklogMaxOps | quote }}
             - name: KVNS_LOG
               value: {{ .Values.config.logLevel | quote }}
             - name: KVNS_ENABLE_DEBUG
