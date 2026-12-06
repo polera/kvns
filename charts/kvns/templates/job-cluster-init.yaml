@@ -1,0 +1,70 @@
+{{- if and (eq .Values.mode "cluster") .Values.cluster.autoInit.enabled }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "kvns.fullname" . }}-cluster-init
+  labels:
+    {{- include "kvns.labels" . | nindent 4 }}
+  annotations:
+    "helm.sh/hook": post-install,post-upgrade
+    "helm.sh/hook-weight": "0"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: {{ .Values.cluster.autoInit.backoffLimit }}
+  ttlSecondsAfterFinished: {{ .Values.cluster.autoInit.ttlSecondsAfterFinished }}
+  template:
+    metadata:
+      labels:
+        {{- include "kvns.selectorLabels" . | nindent 8 }}
+        kvns.io/job: cluster-init
+    spec:
+      serviceAccountName: {{ include "kvns.serviceAccountName" . }}
+      restartPolicy: OnFailure
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: cluster-init
+          image: {{ include "kvns.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- with .Values.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          args:
+            - --cluster-init
+            - --nodes
+            - {{ include "kvns.clusterNodesArg" . | quote }}
+          env:
+            {{- if .Values.auth.enabled }}
+            - name: KVNS_REQUIREPASS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "kvns.authSecretName" . }}
+                  key: {{ .Values.auth.passwordKey }}
+                  optional: true
+            {{- end }}
+            {{- if and .Values.tls.enabled .Values.tls.internodeTls }}
+            - name: KVNS_INTERNODE_TLS
+              value: "true"
+            - name: KVNS_INTERNODE_CA_CERT
+              value: "/etc/kvns/tls/{{ .Values.tls.caFilename }}"
+            {{- end }}
+          {{- if and .Values.tls.enabled .Values.tls.internodeTls }}
+          volumeMounts:
+            - name: tls
+              mountPath: /etc/kvns/tls
+              readOnly: true
+          {{- end }}
+      {{- if and .Values.tls.enabled .Values.tls.internodeTls }}
+      volumes:
+        - name: tls
+          secret:
+            secretName: {{ required "tls.existingSecret is required when tls.enabled is true" .Values.tls.existingSecret }}
+      {{- end }}
+{{- end }}

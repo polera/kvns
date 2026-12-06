@@ -170,6 +170,10 @@ pub struct Config {
     pub tls_key: Option<String>,
     pub replica_of: Option<(String, u16)>,
     pub replica_auth: Option<String>,
+    pub cluster_enabled: bool,
+    pub cluster_node_id: Option<String>,
+    pub cluster_announce_ip: Option<String>,
+    pub cluster_announce_port: Option<u16>,
 }
 
 impl Default for Config {
@@ -208,6 +212,10 @@ impl Default for Config {
             tls_key: None,
             replica_of: None,
             replica_auth: None,
+            cluster_enabled: false,
+            cluster_node_id: None,
+            cluster_announce_ip: None,
+            cluster_announce_port: None,
         }
     }
 }
@@ -306,6 +314,22 @@ impl Config {
             .ok()
             .filter(|s| !s.is_empty())
             .or_else(|| cfg.requirepass.clone());
+        cfg.cluster_enabled = std::env::var("KVNS_CLUSTER_ENABLED")
+            .ok()
+            .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+        cfg.cluster_node_id = std::env::var("KVNS_CLUSTER_NODE_ID")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        cfg.cluster_announce_ip = std::env::var("KVNS_CLUSTER_ANNOUNCE_IP")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        cfg.cluster_announce_port = std::env::var("KVNS_CLUSTER_ANNOUNCE_PORT")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .filter(|&p| p > 0);
         cfg.validate()?;
         Ok(cfg)
     }
@@ -497,6 +521,10 @@ impl Config {
             tls_key: defaults.tls_key,
             replica_of: defaults.replica_of,
             replica_auth: defaults.replica_auth,
+            cluster_enabled: defaults.cluster_enabled,
+            cluster_node_id: defaults.cluster_node_id,
+            cluster_announce_ip: defaults.cluster_announce_ip,
+            cluster_announce_port: defaults.cluster_announce_port,
         })
     }
 

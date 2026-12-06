@@ -1,4 +1,7 @@
-use super::{ConnState, MultiState, dispatch_inner, parse_ns_key};
+use super::{
+    ConnState, MultiState, dispatch_inner, extract_command_keys, is_write_command, parse_ns_key,
+    rewrite_pinned_args, route_decision_to_resp,
+};
 use crate::pubsub::PubSubHub;
 use crate::resp::{append_array_header, resp_err, resp_null_array, resp_ok, wrong_args};
 use crate::store::Store;
@@ -91,6 +94,45 @@ pub(super) async fn cmd_exec(
     }
 
     let _exec_guard = store.enter_exec().await;
+
+    if store.cluster().is_enabled() {
+        let mut owned_keys: Vec<Vec<u8>> = Vec::new();
+        let mut any_write = false;
+        for cmd_args in &ms.queued {
+            if cmd_args.is_empty() {
+                continue;
+            }
+            let cmd_upper: Vec<u8> = cmd_args[0].iter().map(|b| b.to_ascii_uppercase()).collect();
+            if is_write_command(&cmd_upper) {
+                any_write = true;
+            }
+            let effective = conn
+                .pinned_namespace
+                .as_deref()
+                .map(|pinned| rewrite_pinned_args(&cmd_upper, cmd_args, pinned));
+            let slice = effective.as_deref().unwrap_or(cmd_args);
+            for k in extract_command_keys(&cmd_upper, slice) {
+                owned_keys.push(k.to_vec());
+            }
+        }
+        if !owned_keys.is_empty() {
+            let key_refs: Vec<&[u8]> = owned_keys.iter().map(Vec::as_slice).collect();
+            let was_asking = std::mem::take(&mut conn.asking);
+            let decision = store.cluster().route_keys(
+                &key_refs,
+                any_write,
+                conn.readonly,
+                was_asking,
+                |raw| {
+                    let (ns, k) = parse_ns_key(raw);
+                    store.key_exists_locally(&ns, &k)
+                },
+            );
+            if let Some(err_resp) = route_decision_to_resp(decision) {
+                return (err_resp, false);
+            }
+        }
+    }
 
     if !watched.is_empty() {
         let dirty = watched

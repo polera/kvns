@@ -1,19 +1,20 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, ReadHalf};
 use tokio::sync::{Notify, watch};
 
 use crate::persist::{decode_entry, decode_snapshot, encode_entry};
 use crate::store::{Entry, Store};
+use crate::tls::{InterNodeStream, connect_internode};
 
 const MAX_BACKLOG_OPS: usize = 50_000;
+const REPLICA_ACK_TTL: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug)]
 pub enum ReplicationOp {
@@ -30,6 +31,17 @@ pub enum ReplicationOp {
     FlushNs {
         ns: String,
     },
+}
+
+impl ReplicationOp {
+    fn approx_bytes(&self) -> usize {
+        match self {
+            ReplicationOp::Put { ns, key, encoded } => ns.len() + key.len() + encoded.len(),
+            ReplicationOp::Delete { ns, key } => ns.len() + key.len(),
+            ReplicationOp::FlushAll => 8,
+            ReplicationOp::FlushNs { ns } => ns.len(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -49,7 +61,10 @@ pub struct ReplicationState {
     offset: AtomicU64,
     has_subscribers: AtomicBool,
     backlog: Mutex<VecDeque<(u64, ReplicationOp)>>,
+    backlog_bytes: AtomicUsize,
     notify: Arc<Notify>,
+    ack_notify: Arc<Notify>,
+    replica_acks: Mutex<HashMap<String, (u64, Instant)>>,
     role: RwLock<RoleInfo>,
     cancel_tx: Mutex<Option<watch::Sender<bool>>>,
     last_save_unix: AtomicU64,
@@ -68,7 +83,10 @@ impl ReplicationState {
             offset: AtomicU64::new(0),
             has_subscribers: AtomicBool::new(false),
             backlog: Mutex::new(VecDeque::new()),
+            backlog_bytes: AtomicUsize::new(0),
             notify: Arc::new(Notify::new()),
+            ack_notify: Arc::new(Notify::new()),
+            replica_acks: Mutex::new(HashMap::new()),
             role: RwLock::new(RoleInfo::Master { offset: 0 }),
             cancel_tx: Mutex::new(None),
             last_save_unix: AtomicU64::new(0),
@@ -165,13 +183,76 @@ impl ReplicationState {
     }
 
     fn push_op(&self, offset: u64, op: ReplicationOp) {
+        let added = op.approx_bytes();
         let mut q = self.backlog.lock();
-        if q.len() >= MAX_BACKLOG_OPS {
-            q.pop_front();
+        let mut removed = 0usize;
+        if q.len() >= MAX_BACKLOG_OPS
+            && let Some((_, old)) = q.pop_front()
+        {
+            removed = old.approx_bytes();
         }
         q.push_back((offset, op));
         drop(q);
+        let cur = self
+            .backlog_bytes
+            .load(Ordering::Relaxed)
+            .saturating_sub(removed)
+            .saturating_add(added);
+        self.backlog_bytes.store(cur, Ordering::Relaxed);
+        metrics::gauge!("kvns_replication_backlog_bytes").set(cur as f64);
         self.notify.notify_waiters();
+    }
+
+    pub fn record_replica_ack(&self, replica_id: &str, ack_offset: u64) {
+        let now = Instant::now();
+        let current = self.current_offset();
+        let mut acks = self.replica_acks.lock();
+        acks.insert(replica_id.to_owned(), (ack_offset, now));
+        acks.retain(|_, (_, seen)| now.duration_since(*seen) <= REPLICA_ACK_TTL);
+        let active_count = acks.len();
+        drop(acks);
+        metrics::gauge!("kvns_replication_replicas_connected").set(active_count as f64);
+        metrics::gauge!("kvns_replication_lag_ops", "replica_id" => replica_id.to_owned())
+            .set(current.saturating_sub(ack_offset) as f64);
+        self.ack_notify.notify_waiters();
+    }
+
+    fn count_acked_replicas(&self, target_offset: u64) -> usize {
+        let now = Instant::now();
+        let mut acks = self.replica_acks.lock();
+        acks.retain(|_, (_, seen)| now.duration_since(*seen) <= REPLICA_ACK_TTL);
+        acks.values()
+            .filter(|(off, _)| *off >= target_offset)
+            .count()
+    }
+
+    pub async fn wait_for_replicas(&self, numreplicas: usize, timeout: Duration) -> usize {
+        let target_offset = self.current_offset();
+        let current = self.count_acked_replicas(target_offset);
+        if numreplicas == 0 || current >= numreplicas {
+            return current;
+        }
+        let deadline = if timeout.is_zero() {
+            Instant::now() + Duration::from_secs(30)
+        } else {
+            Instant::now() + timeout
+        };
+        loop {
+            let notified = self.ack_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let count = self.count_acked_replicas(target_offset);
+            if count >= numreplicas {
+                return count;
+            }
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return count;
+            };
+            if tokio::time::timeout(rem, notified).await.is_err() {
+                return self.count_acked_replicas(target_offset);
+            }
+        }
     }
 
     pub fn delta_since(&self, since_offset: u64) -> Option<(u64, Vec<ReplicationOp>)> {
@@ -255,7 +336,7 @@ enum RespVal {
     Array(Vec<RespVal>),
 }
 
-async fn read_line(reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>) -> io::Result<String> {
+async fn read_line(reader: &mut BufReader<ReadHalf<InterNodeStream>>) -> io::Result<String> {
     let mut line = String::new();
     let n = reader.read_line(&mut line).await?;
     if n == 0 {
@@ -273,7 +354,7 @@ async fn read_line(reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>) -> io
 }
 
 fn read_resp_val<'a>(
-    reader: &'a mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+    reader: &'a mut BufReader<ReadHalf<InterNodeStream>>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<RespVal>> + Send + 'a>> {
     Box::pin(async move {
         let line = read_line(reader).await?;
@@ -333,7 +414,7 @@ async fn run_replica_loop(
             break;
         }
         let connect = tokio::select! {
-            res = TcpStream::connect(&addr) => res,
+            res = connect_internode(&host, port) => res,
             _ = cancel_rx.changed() => break,
         };
         let stream = match connect {
@@ -347,8 +428,7 @@ async fn run_replica_loop(
                 }
             }
         };
-        let _ = stream.set_nodelay(true);
-        let (read_half, mut write_half) = stream.into_split();
+        let (read_half, mut write_half) = tokio::io::split(stream);
         let mut reader = BufReader::new(read_half);
 
         if let Some(pass) = &auth {
@@ -377,7 +457,9 @@ async fn run_replica_loop(
                 return;
             }
             let off_str = offset.to_string();
-            let sync_cmd = encode_resp_cmd(&[b"KVNS.SYNC", off_str.as_bytes()]);
+            let replica_id = store.cluster().node_id();
+            let sync_cmd =
+                encode_resp_cmd(&[b"KVNS.SYNC", off_str.as_bytes(), replica_id.as_bytes()]);
             if write_half.write_all(&sync_cmd).await.is_err() {
                 break;
             }

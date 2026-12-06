@@ -741,6 +741,8 @@ pub struct Db {
     global: Arc<GlobalAccounting>,
     cold_store: Option<Arc<ColdStore>>,
     replication: Option<Arc<crate::replication::ReplicationState>>,
+    cluster: Option<Arc<crate::cluster::ClusterState>>,
+    pub(crate) slot_keys: HashMap<u16, HashSet<(String, String)>>,
 }
 
 impl Db {
@@ -765,6 +767,42 @@ impl Db {
             global,
             cold_store: None,
             replication: None,
+            cluster: None,
+            slot_keys: HashMap::new(),
+        }
+    }
+
+    fn wire_key_slot(namespace: &str, key: &str) -> u16 {
+        if namespace == "default" {
+            crate::cluster::key_slot(key.as_bytes())
+        } else {
+            let mut buf = Vec::with_capacity(namespace.len() + 1 + key.len());
+            buf.extend_from_slice(namespace.as_bytes());
+            buf.push(b'/');
+            buf.extend_from_slice(key.as_bytes());
+            crate::cluster::key_slot(&buf)
+        }
+    }
+
+    fn index_slot_key(&mut self, namespace: &str, key: &str) {
+        if self.cluster.as_ref().is_some_and(|c| c.is_enabled()) {
+            let slot = Self::wire_key_slot(namespace, key);
+            self.slot_keys
+                .entry(slot)
+                .or_default()
+                .insert((namespace.to_owned(), key.to_owned()));
+        }
+    }
+
+    fn unindex_slot_key(&mut self, namespace: &str, key: &str) {
+        if !self.slot_keys.is_empty() {
+            let slot = Self::wire_key_slot(namespace, key);
+            if let Some(set) = self.slot_keys.get_mut(&slot) {
+                set.remove(&(namespace.to_owned(), key.to_owned()));
+                if set.is_empty() {
+                    self.slot_keys.remove(&slot);
+                }
+            }
         }
     }
 
@@ -1114,7 +1152,12 @@ impl Db {
             }
         }
 
-        let key_delta = if existed { 0 } else { 1 };
+        let key_delta = if existed {
+            0
+        } else {
+            self.index_slot_key(namespace, key);
+            1
+        };
         self.global.adjust(namespace, old_size, new_size, key_delta)
     }
 
@@ -1139,6 +1182,7 @@ impl Db {
             .insert(key.to_owned(), meta)
             .is_some();
         if !existed {
+            self.index_slot_key(namespace, key);
             self.global.inc_cold_keys(namespace);
             self.global.adjust(namespace, 0, 0, 1).emit();
         }
@@ -1237,7 +1281,11 @@ impl Db {
             if let Some(repl) = self.replication.as_ref() {
                 repl.record_delete(namespace, key);
             }
+            self.unindex_slot_key(namespace, key);
         } else {
+            if key_delta > 0 {
+                self.index_slot_key(namespace, key);
+            }
             self.touch_key_version(namespace, key);
             self.persist_entry_if_configured(namespace, key);
         }
@@ -1323,6 +1371,7 @@ impl Db {
             if let Some(repl) = self.replication.as_ref() {
                 repl.record_delete(namespace, key);
             }
+            self.unindex_slot_key(namespace, key);
             self.global.adjust(namespace, size, 0, -1)
         } else {
             self.global.snapshot_ns(namespace)
@@ -1358,6 +1407,7 @@ impl Db {
             if let Some(repl) = self.replication.as_ref() {
                 repl.record_delete(namespace, key);
             }
+            self.unindex_slot_key(namespace, key);
             let m = self.global.adjust(namespace, 0, 0, -1);
             return (true, m);
         }
@@ -1399,6 +1449,7 @@ impl Db {
         self.write_version += 1;
         self.flush_version += 1;
         self.key_versions.clear();
+        self.slot_keys.clear();
     }
 }
 
@@ -1411,6 +1462,7 @@ pub struct StoreShards {
     key_waiters: parking_lot::Mutex<HashMap<(String, String), Arc<tokio::sync::Notify>>>,
     scripts: RwLock<HashMap<String, Vec<u8>>>,
     replication: Arc<crate::replication::ReplicationState>,
+    cluster: Arc<crate::cluster::ClusterState>,
 }
 
 impl StoreShards {
@@ -1418,10 +1470,12 @@ impl StoreShards {
         let n = shard_count.max(1);
         let global = Arc::new(GlobalAccounting::new(memory_limit));
         let replication = Arc::new(crate::replication::ReplicationState::new());
+        let cluster = Arc::new(crate::cluster::ClusterState::new());
         let shards = (0..n)
             .map(|_| {
                 let mut db = Db::with_global(Arc::clone(&global));
                 db.replication = Some(Arc::clone(&replication));
+                db.cluster = Some(Arc::clone(&cluster));
                 RwLock::new(db)
             })
             .collect::<Vec<_>>()
@@ -1435,11 +1489,205 @@ impl StoreShards {
             key_waiters: parking_lot::Mutex::new(HashMap::new()),
             scripts: RwLock::new(HashMap::new()),
             replication,
+            cluster,
         }
     }
 
     pub fn replication(&self) -> &Arc<crate::replication::ReplicationState> {
         &self.replication
+    }
+
+    pub fn cluster(&self) -> &Arc<crate::cluster::ClusterState> {
+        &self.cluster
+    }
+
+    pub(crate) fn key_exists_locally(&self, ns: &str, key: &str) -> bool {
+        let db = self.read_shard(ns, key);
+        if let Some(entry) = db.entries.get(ns).and_then(|m| m.get(key)) {
+            return !entry.is_expired();
+        }
+        if let Some(meta) = db.cold_entries.get(ns).and_then(|m| m.get(key)) {
+            return !meta.is_expired();
+        }
+        false
+    }
+
+    pub fn rebuild_slot_index(&self) {
+        if !self.cluster.is_enabled() {
+            return;
+        }
+        let mut guards = self.write_all();
+        for db in &mut guards {
+            db.slot_keys.clear();
+            let mut pairs: Vec<(String, String)> = Vec::new();
+            for (ns, map) in &db.entries {
+                for (k, entry) in map {
+                    if !entry.is_expired() {
+                        pairs.push((ns.clone(), k.clone()));
+                    }
+                }
+            }
+            for (ns, map) in &db.cold_entries {
+                for (k, meta) in map {
+                    if !meta.is_expired() {
+                        pairs.push((ns.clone(), k.clone()));
+                    }
+                }
+            }
+            for (ns, k) in pairs {
+                let slot = Db::wire_key_slot(&ns, &k);
+                db.slot_keys.entry(slot).or_default().insert((ns, k));
+            }
+        }
+    }
+
+    pub fn count_keys_in_slot(&self, slot: u16) -> usize {
+        let shards = self.read_all();
+        let mut count = 0usize;
+        if self.cluster.is_enabled() {
+            for db in &shards {
+                if let Some(set) = db.slot_keys.get(&slot) {
+                    for (ns, k) in set {
+                        let live = db
+                            .entries
+                            .get(ns)
+                            .and_then(|m| m.get(k))
+                            .is_some_and(|e| !e.is_expired())
+                            || db
+                                .cold_entries
+                                .get(ns)
+                                .and_then(|m| m.get(k))
+                                .is_some_and(|m| !m.is_expired());
+                        if live {
+                            count += 1;
+                        }
+                    }
+                }
+            }
+            return count;
+        }
+        for db in &shards {
+            for (ns, map) in &db.entries {
+                for (k, entry) in map {
+                    if !entry.is_expired() && Db::wire_key_slot(ns, k) == slot {
+                        count += 1;
+                    }
+                }
+            }
+            for (ns, map) in &db.cold_entries {
+                for (k, meta) in map {
+                    if !meta.is_expired() && Db::wire_key_slot(ns, k) == slot {
+                        count += 1;
+                    }
+                }
+            }
+        }
+        count
+    }
+
+    pub fn keys_in_slot(&self, slot: u16, limit: usize) -> Vec<(String, String)> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let shards = self.read_all();
+        let mut out = Vec::new();
+        if self.cluster.is_enabled() {
+            for db in &shards {
+                if let Some(set) = db.slot_keys.get(&slot) {
+                    for (ns, k) in set {
+                        let live = db
+                            .entries
+                            .get(ns)
+                            .and_then(|m| m.get(k))
+                            .is_some_and(|e| !e.is_expired())
+                            || db
+                                .cold_entries
+                                .get(ns)
+                                .and_then(|m| m.get(k))
+                                .is_some_and(|m| !m.is_expired());
+                        if live {
+                            out.push((ns.clone(), k.clone()));
+                            if out.len() >= limit {
+                                return out;
+                            }
+                        }
+                    }
+                }
+            }
+            return out;
+        }
+        for db in &shards {
+            for (ns, map) in &db.entries {
+                for (k, entry) in map {
+                    if !entry.is_expired() && Db::wire_key_slot(ns, k) == slot {
+                        out.push((ns.clone(), k.clone()));
+                        if out.len() >= limit {
+                            return out;
+                        }
+                    }
+                }
+            }
+            for (ns, map) in &db.cold_entries {
+                for (k, meta) in map {
+                    if !meta.is_expired() && Db::wire_key_slot(ns, k) == slot {
+                        out.push((ns.clone(), k.clone()));
+                        if out.len() >= limit {
+                            return out;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) async fn export_slot_batch(
+        &self,
+        slot: u16,
+        max_keys: usize,
+    ) -> Result<Vec<(String, String, u64, Vec<u8>)>, String> {
+        let candidates = self.keys_in_slot(slot, max_keys);
+        let mut batch = Vec::with_capacity(candidates.len());
+        for (ns, key) in candidates {
+            self.promote_if_cold(&ns, &key).await;
+            let db = self.read_shard(&ns, &key);
+            if let Some(entry) = db.entries.get(&ns).and_then(|m| m.get(&key))
+                && !entry.is_expired()
+            {
+                let version = db
+                    .key_versions
+                    .get(&ns)
+                    .and_then(|m| m.get(&key))
+                    .copied()
+                    .unwrap_or(0);
+                let encoded = crate::persist::encode_entry(entry)
+                    .map_err(|e| format!("failed to encode entry {ns}/{key}: {e}"))?;
+                batch.push((ns, key, version, encoded));
+            }
+        }
+        Ok(batch)
+    }
+
+    pub(crate) fn delete_migrated_key_if_unchanged(
+        &self,
+        ns: &str,
+        key: &str,
+        expected_version: u64,
+    ) -> bool {
+        let mut db = self.write_shard(ns, key);
+        let current = db
+            .key_versions
+            .get(ns)
+            .and_then(|m| m.get(key))
+            .copied()
+            .unwrap_or(0);
+        if current != expected_version {
+            return false;
+        }
+        let (removed, m) = db.delete_any_deferred(ns, key);
+        drop(db);
+        m.emit();
+        removed
     }
 
     pub(crate) fn replace_all_from_replication(

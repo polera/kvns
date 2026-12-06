@@ -1,0 +1,17 @@
+{{- if or .Values.pdb.enabled (and (eq .Values.mode "cluster") (gt (int .Values.cluster.nodes) 1)) }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "kvns.fullname" . }}
+  labels:
+    {{- include "kvns.labels" . | nindent 4 }}
+spec:
+  {{- if .Values.pdb.minAvailable }}
+  minAvailable: {{ .Values.pdb.minAvailable }}
+  {{- else }}
+  maxUnavailable: {{ .Values.pdb.maxUnavailable }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "kvns.selectorLabels" . | nindent 6 }}
+{{- end }}

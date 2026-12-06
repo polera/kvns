@@ -5269,3 +5269,418 @@ async fn primary_replica_replication_full_sync_delta_and_promotion() {
 
     server_task.abort();
 }
+
+#[tokio::test]
+async fn wait_command_tracks_connected_replica_acks() {
+    use tokio::net::TcpListener;
+    use tokio::sync::Semaphore;
+
+    let primary_store = make_store();
+    let primary_hub = make_hub();
+    let mut primary_conn = make_conn();
+
+    let (wait_zero, _) = dispatch(
+        &args(&["WAIT", "1", "20"]),
+        &primary_store,
+        &mut primary_conn,
+        &primary_hub,
+    )
+    .await;
+    assert_eq!(&*wait_zero, b":0\r\n");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary_addr = listener.local_addr().unwrap();
+    let primary_store_srv = Arc::clone(&primary_store);
+    let primary_hub_srv = primary_hub.clone();
+    let limiter = Arc::new(Semaphore::new(16));
+    let server_task = tokio::spawn(async move {
+        let limits = crate::server::ServerLimits {
+            resp: crate::resp::RespLimits::default(),
+            idle_timeout: None,
+            write_timeout: None,
+            enable_debug: false,
+            auth: Arc::new(crate::auth::AuthConfig::default()),
+        };
+        while let Ok((stream, _)) = listener.accept().await {
+            let permit = Arc::clone(&limiter).acquire_owned().await.unwrap();
+            tokio::spawn(crate::server::handle_connection(
+                stream,
+                Arc::clone(&primary_store_srv),
+                limits.clone(),
+                permit,
+                primary_hub_srv.clone(),
+            ));
+        }
+    });
+
+    let replica_store = make_store();
+    let replica_hub = make_hub();
+    let mut replica_conn = make_conn();
+    let port_str = primary_addr.port().to_string();
+    dispatch(
+        &args(&["REPLICAOF", "127.0.0.1", &port_str]),
+        &replica_store,
+        &mut replica_conn,
+        &replica_hub,
+    )
+    .await;
+
+    dispatch(
+        &args(&["SET", "app/waitkey", "v1"]),
+        &primary_store,
+        &mut primary_conn,
+        &primary_hub,
+    )
+    .await;
+
+    let (wait_one, _) = dispatch(
+        &args(&["WAIT", "1", "2000"]),
+        &primary_store,
+        &mut primary_conn,
+        &primary_hub,
+    )
+    .await;
+    assert_eq!(&*wait_one, b":1\r\n");
+
+    replica_store.replication().promote_to_master();
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn cluster_routing_redirects_crossslot_readonly_and_discovery() {
+    let store = make_store();
+    let hub = make_hub();
+    let mut conn = make_conn();
+
+    let topo_file = std::env::temp_dir().join(format!(
+        "kvns_cluster_topo_{}.conf",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    store.cluster().configure(
+        true,
+        Some("node1".to_string()),
+        "127.0.0.1".to_string(),
+        6480,
+        Some(topo_file.clone()),
+    );
+    assert!(!store.cluster().is_ready());
+
+    let (down, _) = dispatch(&args(&["SET", "bar", "1"]), &store, &mut conn, &hub).await;
+    assert!(down.starts_with(b"-CLUSTERDOWN"));
+
+    let nodes = "\
+node1 127.0.0.1 6480 master - 0-8191
+node2 127.0.0.1 6481 master - 8192-16383
+node3 127.0.0.1 6482 slave node1
+";
+    let (set_ok, _) = dispatch(
+        &args(&["CLUSTERX", "SETNODES", nodes, "1"]),
+        &store,
+        &mut conn,
+        &hub,
+    )
+    .await;
+    assert_eq!(&*set_ok, b"+OK\r\n");
+    assert!(store.cluster().is_ready());
+
+    let (stale, _) = dispatch(
+        &args(&["CLUSTERX", "SETNODES", nodes, "1"]),
+        &store,
+        &mut conn,
+        &hub,
+    )
+    .await;
+    assert!(stale.starts_with(b"-ERR"));
+
+    let (ver, _) = dispatch(&args(&["CLUSTERX", "VERSION"]), &store, &mut conn, &hub).await;
+    assert_eq!(&*ver, b":1\r\n");
+
+    let (ks, _) = dispatch(
+        &args(&["CLUSTER", "KEYSLOT", "foo"]),
+        &store,
+        &mut conn,
+        &hub,
+    )
+    .await;
+    assert_eq!(&*ks, b":12182\r\n");
+
+    let (ok, _) = dispatch(&args(&["SET", "bar", "hello"]), &store, &mut conn, &hub).await;
+    assert_eq!(&*ok, b"+OK\r\n");
+
+    let (moved, _) = dispatch(&args(&["SET", "foo", "1"]), &store, &mut conn, &hub).await;
+    assert_eq!(&*moved, b"-MOVED 12182 127.0.0.1:6481\r\n");
+
+    let (cross, _) = dispatch(&args(&["MGET", "bar", "foo"]), &store, &mut conn, &hub).await;
+    assert!(cross.starts_with(b"-CROSSSLOT"));
+
+    let (coloc_ok, _) = dispatch(
+        &args(&["MSET", "ns/{bar}/a", "1", "ns/{bar}/b", "2"]),
+        &store,
+        &mut conn,
+        &hub,
+    )
+    .await;
+    assert_eq!(&*coloc_ok, b"+OK\r\n");
+
+    let (eval_cross, _) = dispatch(
+        &args(&["EVAL", "return 1", "2", "bar", "foo"]),
+        &store,
+        &mut conn,
+        &hub,
+    )
+    .await;
+    assert!(eval_cross.starts_with(b"-CROSSSLOT"));
+
+    dispatch(&args(&["MULTI"]), &store, &mut conn, &hub).await;
+    dispatch(&args(&["SET", "bar", "x"]), &store, &mut conn, &hub).await;
+    dispatch(&args(&["SET", "foo", "y"]), &store, &mut conn, &hub).await;
+    let (tx_cross, _) = dispatch(&args(&["EXEC"]), &store, &mut conn, &hub).await;
+    assert!(tx_cross.starts_with(b"-CROSSSLOT"));
+
+    let (info, _) = dispatch(&args(&["CLUSTER", "INFO"]), &store, &mut conn, &hub).await;
+    let info_s = String::from_utf8_lossy(&info);
+    assert!(info_s.contains("cluster_state:ok"));
+    assert!(info_s.contains("cluster_slots_assigned:16384"));
+    assert!(info_s.contains("cluster_size:2"));
+
+    let (slots, _) = dispatch(&args(&["CLUSTER", "SLOTS"]), &store, &mut conn, &hub).await;
+    let slots_s = String::from_utf8_lossy(&slots);
+    assert!(slots_s.contains("node1") && slots_s.contains("node2") && slots_s.contains("node3"));
+
+    let (shards, _) = dispatch(&args(&["CLUSTER", "SHARDS"]), &store, &mut conn, &hub).await;
+    let shards_s = String::from_utf8_lossy(&shards);
+    assert!(
+        shards_s.contains("slots") && shards_s.contains("nodes") && shards_s.contains("online")
+    );
+
+    let (cnt, _) = dispatch(
+        &args(&["CLUSTER", "COUNTKEYSINSLOT", "5061"]),
+        &store,
+        &mut conn,
+        &hub,
+    )
+    .await;
+    assert_eq!(&*cnt, b":3\r\n");
+
+    let (keys_in_slot, _) = dispatch(
+        &args(&["CLUSTER", "GETKEYSINSLOT", "5061", "10"]),
+        &store,
+        &mut conn,
+        &hub,
+    )
+    .await;
+    assert!(String::from_utf8_lossy(&keys_in_slot).contains("bar"));
+
+    store.cluster().set_slot_migration(
+        5061,
+        Some(crate::cluster::SlotMigration::Migrating {
+            target_id: "node2".to_string(),
+            target_host: "127.0.0.1".to_string(),
+            target_port: 6481,
+        }),
+    );
+    let (local_hit, _) = dispatch(&args(&["GET", "bar"]), &store, &mut conn, &hub).await;
+    assert_eq!(&*local_hit, b"$5\r\nhello\r\n");
+    let (ask_miss, _) = dispatch(&args(&["GET", "{bar}:missing"]), &store, &mut conn, &hub).await;
+    assert_eq!(&*ask_miss, b"-ASK 5061 127.0.0.1:6481\r\n");
+
+    store.cluster().set_slot_migration(
+        12182,
+        Some(crate::cluster::SlotMigration::Importing {
+            source_id: "node2".to_string(),
+            source_host: "127.0.0.1".to_string(),
+            source_port: 6481,
+        }),
+    );
+    let (no_ask, _) = dispatch(&args(&["GET", "foo"]), &store, &mut conn, &hub).await;
+    assert_eq!(&*no_ask, b"-MOVED 12182 127.0.0.1:6481\r\n");
+    let (ask_ok, _) = dispatch(&args(&["ASKING"]), &store, &mut conn, &hub).await;
+    assert_eq!(&*ask_ok, b"+OK\r\n");
+    let (with_ask, _) = dispatch(&args(&["GET", "foo"]), &store, &mut conn, &hub).await;
+    assert_eq!(&*with_ask, b"$-1\r\n");
+    let (after_ask, _) = dispatch(&args(&["GET", "foo"]), &store, &mut conn, &hub).await;
+    assert_eq!(&*after_ask, b"-MOVED 12182 127.0.0.1:6481\r\n");
+
+    let (ro_set, _) = dispatch(
+        &args(&["CLUSTERX", "SETNODEID", "node3"]),
+        &store,
+        &mut conn,
+        &hub,
+    )
+    .await;
+    assert_eq!(&*ro_set, b"+OK\r\n");
+    store.cluster().set_slot_migration(5061, None);
+    let (rep_no_ro, _) = dispatch(&args(&["GET", "bar"]), &store, &mut conn, &hub).await;
+    assert_eq!(&*rep_no_ro, b"-MOVED 5061 127.0.0.1:6480\r\n");
+    let (ro_ok, _) = dispatch(&args(&["READONLY"]), &store, &mut conn, &hub).await;
+    assert_eq!(&*ro_ok, b"+OK\r\n");
+    let (rep_read, _) = dispatch(&args(&["GET", "bar"]), &store, &mut conn, &hub).await;
+    assert_eq!(&*rep_read, b"$5\r\nhello\r\n");
+    let (rep_write, _) = dispatch(&args(&["SET", "bar", "nope"]), &store, &mut conn, &hub).await;
+    assert_eq!(&*rep_write, b"-MOVED 5061 127.0.0.1:6480\r\n");
+
+    let store2 = make_store();
+    store2.cluster().configure(
+        true,
+        Some("node1".to_string()),
+        "127.0.0.1".to_string(),
+        6480,
+        Some(topo_file.clone()),
+    );
+    assert!(store2.cluster().load_persisted_topology().unwrap());
+    assert_eq!(store2.cluster().epoch(), 1);
+    assert!(store2.cluster().is_ready());
+
+    let _ = std::fs::remove_file(&topo_file);
+}
+
+#[tokio::test]
+async fn cluster_online_slot_migration_transfers_keys_ttl_and_flips_ownership() {
+    use tokio::net::TcpListener;
+    use tokio::sync::Semaphore;
+
+    let src_store = make_store();
+    let src_hub = make_hub();
+    let mut src_conn = make_conn();
+
+    let dst_store = make_store();
+    let dst_hub = make_hub();
+    let mut dst_conn = make_conn();
+
+    let dst_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dst_addr = dst_listener.local_addr().unwrap();
+    let dst_store_srv = Arc::clone(&dst_store);
+    let dst_hub_srv = dst_hub.clone();
+    let limiter = Arc::new(Semaphore::new(32));
+    let dst_task = tokio::spawn(async move {
+        let limits = crate::server::ServerLimits {
+            resp: crate::resp::RespLimits::default(),
+            idle_timeout: None,
+            write_timeout: None,
+            enable_debug: false,
+            auth: Arc::new(crate::auth::AuthConfig::default()),
+        };
+        while let Ok((stream, _)) = dst_listener.accept().await {
+            let permit = Arc::clone(&limiter).acquire_owned().await.unwrap();
+            tokio::spawn(crate::server::handle_connection(
+                stream,
+                Arc::clone(&dst_store_srv),
+                limits.clone(),
+                permit,
+                dst_hub_srv.clone(),
+            ));
+        }
+    });
+
+    src_store.cluster().configure(
+        true,
+        Some("node1".to_string()),
+        "127.0.0.1".to_string(),
+        6480,
+        None,
+    );
+    dst_store.cluster().configure(
+        true,
+        Some("node2".to_string()),
+        "127.0.0.1".to_string(),
+        dst_addr.port(),
+        None,
+    );
+
+    let nodes = format!(
+        "node1 127.0.0.1 6480 master - 0-8191\nnode2 127.0.0.1 {} master - 8192-16383\n",
+        dst_addr.port()
+    );
+    dispatch(
+        &args(&["CLUSTERX", "SETNODES", &nodes, "1"]),
+        &src_store,
+        &mut src_conn,
+        &src_hub,
+    )
+    .await;
+    dispatch(
+        &args(&["CLUSTERX", "SETNODES", &nodes, "1"]),
+        &dst_store,
+        &mut dst_conn,
+        &dst_hub,
+    )
+    .await;
+
+    dispatch(
+        &args(&["SET", "ns/{bar}:1", "v1", "EX", "60"]),
+        &src_store,
+        &mut src_conn,
+        &src_hub,
+    )
+    .await;
+    dispatch(
+        &args(&["HSET", "ns/{bar}:h", "f", "val"]),
+        &src_store,
+        &mut src_conn,
+        &src_hub,
+    )
+    .await;
+    assert_eq!(src_store.count_keys_in_slot(5061), 2);
+
+    let (mig_ok, _) = dispatch(
+        &args(&["CLUSTERX", "MIGRATE", "5061", "node2"]),
+        &src_store,
+        &mut src_conn,
+        &src_hub,
+    )
+    .await;
+    assert_eq!(&*mig_ok, b"+OK\r\n");
+
+    assert_eq!(src_store.count_keys_in_slot(5061), 0);
+    assert_eq!(dst_store.count_keys_in_slot(5061), 2);
+
+    let (src_moved, _) = dispatch(
+        &args(&["GET", "ns/{bar}:1"]),
+        &src_store,
+        &mut src_conn,
+        &src_hub,
+    )
+    .await;
+    assert_eq!(
+        String::from_utf8_lossy(&src_moved),
+        format!("-MOVED 5061 127.0.0.1:{}\r\n", dst_addr.port())
+    );
+
+    let (dst_v1, _) = dispatch(
+        &args(&["GET", "ns/{bar}:1"]),
+        &dst_store,
+        &mut dst_conn,
+        &dst_hub,
+    )
+    .await;
+    assert_eq!(&*dst_v1, b"$2\r\nv1\r\n");
+
+    let (dst_ttl, _) = dispatch(
+        &args(&["TTL", "ns/{bar}:1"]),
+        &dst_store,
+        &mut dst_conn,
+        &dst_hub,
+    )
+    .await;
+    let ttl_val: i64 = std::str::from_utf8(&dst_ttl)
+        .unwrap()
+        .trim_start_matches(':')
+        .trim_end_matches("\r\n")
+        .parse()
+        .unwrap();
+    assert!(ttl_val > 0 && ttl_val <= 60);
+
+    let (dst_h, _) = dispatch(
+        &args(&["HGET", "ns/{bar}:h", "f"]),
+        &dst_store,
+        &mut dst_conn,
+        &dst_hub,
+    )
+    .await;
+    assert_eq!(&*dst_h, b"$3\r\nval\r\n");
+
+    dst_task.abort();
+}

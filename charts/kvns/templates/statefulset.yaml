@@ -1,0 +1,253 @@
+{{- if not (or (eq .Values.mode "standalone") (eq .Values.mode "cluster")) }}
+{{- fail (printf "invalid mode %q: expected \"standalone\" or \"cluster\"" .Values.mode) }}
+{{- end }}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "kvns.fullname" . }}
+  labels:
+    {{- include "kvns.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ include "kvns.headlessServiceName" . }}
+  replicas: {{ include "kvns.replicas" . }}
+  podManagementPolicy: {{ if eq .Values.mode "cluster" }}Parallel{{ else }}OrderedReady{{ end }}
+  selector:
+    matchLabels:
+      {{- include "kvns.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "kvns.selectorLabels" . | nindent 8 }}
+        kvns.io/mode: {{ .Values.mode | quote }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "kvns.serviceAccountName" . }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: kvns
+          image: {{ include "kvns.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- with .Values.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          ports:
+            - name: resp
+              containerPort: {{ .Values.config.port }}
+              protocol: TCP
+            - name: metrics
+              containerPort: {{ .Values.config.metricsPort }}
+              protocol: TCP
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: KVNS_HOST
+              value: "0.0.0.0"
+            - name: KVNS_PORT
+              value: {{ .Values.config.port | quote }}
+            - name: KVNS_METRICS_HOST
+              value: "0.0.0.0"
+            - name: KVNS_METRICS_PORT
+              value: {{ .Values.config.metricsPort | quote }}
+            - name: KVNS_DATA_DIR
+              value: "/data/kvns"
+            - name: KVNS_MEMORY_LIMIT
+              value: {{ int64 .Values.config.memoryLimit | quote }}
+            - name: KVNS_EVICTION_POLICY
+              value: {{ .Values.config.evictionPolicy | quote }}
+            - name: KVNS_EVICTION_THRESHOLD
+              value: {{ .Values.config.evictionThreshold | quote }}
+            - name: KVNS_SHARED_VALUES
+              value: {{ .Values.config.sharedValues | quote }}
+            - name: KVNS_COLD_ENABLED
+              value: {{ .Values.config.coldEnabled | quote }}
+            - name: KVNS_COLD_THRESHOLD
+              value: {{ .Values.config.coldThreshold | quote }}
+            - name: KVNS_IDLE_TIMEOUT
+              value: {{ .Values.config.idleTimeout | quote }}
+            - name: KVNS_WRITE_TIMEOUT
+              value: {{ .Values.config.writeTimeout | quote }}
+            - name: KVNS_SHUTDOWN_DRAIN_SECS
+              value: {{ .Values.config.shutdownDrainSecs | quote }}
+            - name: KVNS_MAX_CLIENTS
+              value: {{ .Values.config.maxClients | quote }}
+            - name: KVNS_LOG
+              value: {{ .Values.config.logLevel | quote }}
+            - name: KVNS_ENABLE_DEBUG
+              value: {{ .Values.config.enableDebug | quote }}
+            {{- if gt (int .Values.config.shardCount) 0 }}
+            - name: KVNS_SHARD_COUNT
+              value: {{ .Values.config.shardCount | quote }}
+            {{- end }}
+            {{- if .Values.config.nsEviction }}
+            - name: KVNS_NS_EVICTION
+              value: {{ .Values.config.nsEviction | quote }}
+            {{- end }}
+            {{- if .Values.config.nsMemoryLimits }}
+            - name: KVNS_NS_MEMORY_LIMITS
+              value: {{ .Values.config.nsMemoryLimits | quote }}
+            {{- end }}
+            {{- if .Values.config.persistPath }}
+            - name: KVNS_PERSIST_PATH
+              value: {{ .Values.config.persistPath | quote }}
+            {{- end }}
+            {{- if gt (int .Values.config.persistInterval) 0 }}
+            - name: KVNS_PERSIST_INTERVAL
+              value: {{ .Values.config.persistInterval | quote }}
+            {{- end }}
+            {{- if and (eq .Values.mode "standalone") .Values.standalone.replicaOf }}
+            - name: KVNS_REPLICAOF
+              value: {{ .Values.standalone.replicaOf | quote }}
+            {{- end }}
+            {{- if eq .Values.mode "cluster" }}
+            - name: KVNS_CLUSTER_ENABLED
+              value: "true"
+            - name: KVNS_CLUSTER_NODE_ID
+              value: "$(POD_NAME)"
+            - name: KVNS_CLUSTER_ANNOUNCE_IP
+              value: "$(POD_NAME).{{ include "kvns.headlessServiceName" . }}.{{ .Release.Namespace }}.svc.{{ .Values.clusterDomain }}"
+            - name: KVNS_CLUSTER_ANNOUNCE_PORT
+              value: {{ .Values.config.port | quote }}
+            - name: KVNS_MIGRATION_BATCH_KEYS
+              value: {{ .Values.cluster.migration.batchKeys | quote }}
+            {{- if gt (int64 .Values.cluster.migration.rateLimitBytes) 0 }}
+            - name: KVNS_MIGRATION_RATE_LIMIT_BYTES
+              value: {{ int64 .Values.cluster.migration.rateLimitBytes | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if .Values.auth.enabled }}
+            - name: KVNS_REQUIREPASS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "kvns.authSecretName" . }}
+                  key: {{ .Values.auth.passwordKey }}
+                  optional: true
+            - name: KVNS_NS_TOKENS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "kvns.authSecretName" . }}
+                  key: {{ .Values.auth.nsTokensKey }}
+                  optional: true
+            {{- end }}
+            {{- if .Values.tls.enabled }}
+            - name: KVNS_TLS_CERT
+              value: "/etc/kvns/tls/{{ .Values.tls.certFilename }}"
+            - name: KVNS_TLS_KEY
+              value: "/etc/kvns/tls/{{ .Values.tls.keyFilename }}"
+            {{- if .Values.tls.internodeTls }}
+            - name: KVNS_INTERNODE_TLS
+              value: "true"
+            - name: KVNS_INTERNODE_CA_CERT
+              value: "/etc/kvns/tls/{{ .Values.tls.caFilename }}"
+            {{- end }}
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- if .Values.probes.startup.enabled }}
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            periodSeconds: {{ .Values.probes.startup.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.startup.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.startup.failureThreshold }}
+          {{- end }}
+          {{- if .Values.probes.liveness.enabled }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: {{ .Values.probes.liveness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
+          {{- end }}
+          {{- if .Values.probes.readiness.enabled }}
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: metrics
+            initialDelaySeconds: {{ .Values.probes.readiness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.readiness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.readiness.failureThreshold }}
+          {{- end }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            {{- if .Values.tls.enabled }}
+            - name: tls
+              mountPath: /etc/kvns/tls
+              readOnly: true
+            {{- end }}
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      volumes:
+        {{- if not .Values.persistence.enabled }}
+        - name: data
+          emptyDir: {}
+        {{- end }}
+        {{- if .Values.tls.enabled }}
+        - name: tls
+          secret:
+            secretName: {{ required "tls.existingSecret is required when tls.enabled is true" .Values.tls.existingSecret }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.affinity }}
+      affinity:
+        {{- toYaml .Values.affinity | nindent 8 }}
+      {{- else if eq .Values.mode "cluster" }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    {{- include "kvns.selectorLabels" . | nindent 20 }}
+                topologyKey: kubernetes.io/hostname
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+  {{- if .Values.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        {{- with .Values.persistence.annotations }}
+        annotations:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+      spec:
+        accessModes:
+          {{- toYaml .Values.persistence.accessModes | nindent 10 }}
+        {{- if .Values.persistence.storageClass }}
+        storageClassName: {{ .Values.persistence.storageClass | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.size | quote }}
+  {{- end }}

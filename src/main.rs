@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(target_os = "linux")]
 use kvns::uring_server;
-use kvns::{admin_http, auth, cold, commands, config, persist, pubsub, resp, server, store, tls};
+use kvns::{
+    admin_http, auth, cold, commands, config, persist, pubsub, rebalance, resp, server, store, tls,
+};
 
 use metrics_exporter_prometheus::PrometheusBuilder;
 use tokio::sync::{Semaphore, watch};
@@ -23,6 +25,144 @@ fn maybe_run_healthcheck() {
                 eprintln!("healthcheck failed: {e}");
                 std::process::exit(1);
             }
+        }
+    }
+}
+
+fn maybe_run_rebalance() {
+    let args: Vec<String> = std::env::args().collect();
+    if !args.iter().any(|a| a == "--rebalance") {
+        return;
+    }
+    let mut seed = format!(
+        "{}:{}",
+        std::env::var("KVNS_HOST").unwrap_or_else(|_| "127.0.0.1".to_string()),
+        std::env::var("KVNS_PORT").unwrap_or_else(|_| "6379".to_string())
+    );
+    let mut drain: Option<String> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--seed" if i + 1 < args.len() => {
+                seed = args[i + 1].clone();
+                i += 2;
+            }
+            "--drain" if i + 1 < args.len() => {
+                drain = Some(args[i + 1].clone());
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    let Some((host, port_str)) = seed.rsplit_once(':') else {
+        eprintln!("invalid --seed address: {seed}");
+        std::process::exit(1);
+    };
+    let Ok(port) = port_str.parse::<u16>() else {
+        eprintln!("invalid --seed port: {port_str}");
+        std::process::exit(1);
+    };
+    let auth = std::env::var("KVNS_REPLICA_AUTH")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("KVNS_REQUIREPASS")
+                .ok()
+                .filter(|s| !s.is_empty())
+        });
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("failed to build tokio runtime");
+    match rt.block_on(rebalance::run_rebalance(
+        host,
+        port,
+        drain.as_deref(),
+        auth.as_deref(),
+    )) {
+        Ok(moved) => {
+            println!("rebalance complete: moved {moved} slots");
+            std::process::exit(0);
+        }
+        Err(e) => {
+            eprintln!("rebalance failed: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn maybe_run_cluster_init() {
+    let args: Vec<String> = std::env::args().collect();
+    if !args.iter().any(|a| a == "--cluster-init") {
+        return;
+    }
+    let mut nodes_spec = String::new();
+    let mut announce_ip: Option<String> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--nodes" if i + 1 < args.len() => {
+                nodes_spec = args[i + 1].clone();
+                i += 2;
+            }
+            "--announce-ip" if i + 1 < args.len() => {
+                let val = args[i + 1].trim().to_string();
+                if !val.is_empty() {
+                    announce_ip = Some(val);
+                }
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    let mut nodes = Vec::new();
+    for entry in nodes_spec
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let parts: Vec<&str> = entry.split(':').collect();
+        if parts.len() != 3 {
+            eprintln!("invalid --nodes entry (expected id:host:port): {entry}");
+            std::process::exit(1);
+        }
+        let Ok(port) = parts[2].parse::<u16>() else {
+            eprintln!("invalid port in --nodes entry: {entry}");
+            std::process::exit(1);
+        };
+        let connect_host = parts[1].to_string();
+        let announce_host = announce_ip.clone().unwrap_or_else(|| connect_host.clone());
+        nodes.push(rebalance::ClusterInitNode {
+            id: parts[0].to_string(),
+            connect_host,
+            announce_host,
+            port,
+        });
+    }
+    let auth = std::env::var("KVNS_REPLICA_AUTH")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("KVNS_REQUIREPASS")
+                .ok()
+                .filter(|s| !s.is_empty())
+        });
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("failed to build tokio runtime");
+    match rt.block_on(rebalance::run_cluster_init(&nodes, auth.as_deref())) {
+        Ok(true) => {
+            println!("cluster initialized across {} nodes", nodes.len());
+            std::process::exit(0);
+        }
+        Ok(false) => {
+            println!("cluster already initialized");
+            std::process::exit(0);
+        }
+        Err(e) => {
+            eprintln!("cluster init failed: {e}");
+            std::process::exit(1);
         }
     }
 }
@@ -49,6 +189,7 @@ fn load_config() -> config::Config {
 fn install_metrics(
     config: &config::Config,
     ready: Arc<AtomicBool>,
+    cluster_ready: Arc<AtomicBool>,
     shutdown_rx: watch::Receiver<bool>,
 ) {
     let metrics_addr: SocketAddr = config
@@ -59,7 +200,9 @@ fn install_metrics(
         .install_recorder()
         .expect("failed to install Prometheus recorder");
     tokio::spawn(async move {
-        if let Err(e) = admin_http::serve_admin_http(metrics_addr, handle, ready, shutdown_rx).await
+        if let Err(e) =
+            admin_http::serve_admin_http(metrics_addr, handle, ready, cluster_ready, shutdown_rx)
+                .await
         {
             error!(error = %e, addr = %metrics_addr, "admin HTTP server failed");
         }
@@ -155,6 +298,63 @@ fn install_metrics(
         "Whether this replica is currently connected to its primary (1 or 0)"
     );
     metrics::describe_gauge!(
+        "kvns_replication_replicas_connected",
+        "Number of active replicas currently syncing from this primary"
+    );
+    metrics::describe_gauge!(
+        "kvns_replication_lag_ops",
+        "Replication lag in operations per connected replica"
+    );
+    metrics::describe_gauge!(
+        "kvns_replication_backlog_bytes",
+        "Approximate memory size of the primary replication backlog in bytes"
+    );
+    metrics::describe_counter!(
+        "kvns_replication_full_syncs_total",
+        "Total full snapshot syncs served to replicas"
+    );
+    metrics::describe_gauge!(
+        "kvns_cluster_state",
+        "Cluster health state (1 = ok, 0 = fail)"
+    );
+    metrics::describe_gauge!(
+        "kvns_cluster_topology_epoch",
+        "Current cluster topology version epoch"
+    );
+    metrics::describe_gauge!(
+        "kvns_cluster_slots_assigned",
+        "Total hash slots assigned across the cluster"
+    );
+    metrics::describe_gauge!("kvns_cluster_slots_owned", "Hash slots owned by this node");
+    metrics::describe_gauge!(
+        "kvns_cluster_nodes_total",
+        "Number of known cluster nodes by role"
+    );
+    metrics::describe_counter!(
+        "kvns_cluster_redirects_total",
+        "Cluster command redirects and slot errors by type"
+    );
+    metrics::describe_gauge!(
+        "kvns_cluster_slot_migrations_active",
+        "Number of in-flight slot migrations"
+    );
+    metrics::describe_counter!(
+        "kvns_cluster_slot_migrations_total",
+        "Total slot migrations completed by direction and result"
+    );
+    metrics::describe_counter!(
+        "kvns_cluster_slot_migration_keys_total",
+        "Total keys transferred during slot migrations by direction"
+    );
+    metrics::describe_counter!(
+        "kvns_cluster_slot_migration_bytes_total",
+        "Total bytes transferred during slot migrations by direction"
+    );
+    metrics::describe_histogram!(
+        "kvns_cluster_slot_migration_duration_seconds",
+        "Duration of individual slot migrations in seconds by direction"
+    );
+    metrics::describe_gauge!(
         "kvns_connections_active",
         "Current number of active client connections"
     );
@@ -190,6 +390,7 @@ fn install_metrics(
 
 fn build_store(
     config: &config::Config,
+    cluster_ready: Arc<AtomicBool>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> (store::Store, Option<tokio::task::JoinHandle<()>>) {
     let mut store_shards = store::StoreShards::new(config.memory_limit, config.shard_count)
@@ -279,6 +480,43 @@ fn build_store(
             *port,
             config.replica_auth.clone(),
         );
+    }
+    if config.cluster_enabled {
+        let announce_host = config
+            .cluster_announce_ip
+            .clone()
+            .unwrap_or_else(|| config.host.clone());
+        let announce_port = config.cluster_announce_port.unwrap_or(config.port);
+        let topo_path = config
+            .data_dir
+            .as_ref()
+            .map(|dir| PathBuf::from(dir).join("cluster_topology.conf"));
+        store.cluster().configure(
+            true,
+            config.cluster_node_id.clone(),
+            announce_host,
+            announce_port,
+            topo_path,
+        );
+        store.rebuild_slot_index();
+        store.cluster().attach_ready_flag(cluster_ready);
+        match store.cluster().load_persisted_topology() {
+            Ok(true) => info!(
+                epoch = store.cluster().epoch(),
+                node_id = %store.cluster().node_id(),
+                "loaded persisted cluster topology"
+            ),
+            Ok(false) => info!(
+                node_id = %store.cluster().node_id(),
+                "cluster mode enabled; awaiting CLUSTERX SETNODES"
+            ),
+            Err(e) => {
+                error!(error = %e, "failed to load persisted cluster topology");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        cluster_ready.store(true, Ordering::Release);
     }
     (store, flush_handle)
 }
@@ -372,12 +610,20 @@ async fn shutdown_flush(
 fn main() {
     use tracing::debug;
     maybe_run_healthcheck();
+    maybe_run_cluster_init();
+    maybe_run_rebalance();
     init_tracing();
 
     let config = load_config();
     store::set_shared_values(config.shared_values);
     if config.tls_cert.is_some() {
         let rt = tokio::runtime::Runtime::new().expect("failed to build Tokio runtime for TLS");
+        rt.block_on(run_tokio_server(config));
+        return;
+    }
+    if let Err(e) = tokio_uring::Runtime::new(&tokio_uring::builder()) {
+        warn!(error = %e, "io_uring unavailable; falling back to tokio epoll runtime");
+        let rt = tokio::runtime::Runtime::new().expect("failed to build Tokio runtime");
         rt.block_on(run_tokio_server(config));
         return;
     }
@@ -405,8 +651,14 @@ fn main() {
     let ready0 = Arc::clone(&ready);
     let t0 = std::thread::spawn(move || {
         tokio_uring::start(async move {
-            install_metrics(&config0, Arc::clone(&ready0), shutdown_rx0.clone());
-            let (store, flush_handle) = build_store(&config0, shutdown_rx0.clone());
+            let cluster_ready0 = Arc::new(AtomicBool::new(!config0.cluster_enabled));
+            install_metrics(
+                &config0,
+                Arc::clone(&ready0),
+                Arc::clone(&cluster_ready0),
+                shutdown_rx0.clone(),
+            );
+            let (store, flush_handle) = build_store(&config0, cluster_ready0, shutdown_rx0.clone());
 
             let hub = pubsub::new_hub();
             let max_clients = config0.max_clients.max(1);
@@ -594,9 +846,15 @@ async fn run_tokio_server(config: config::Config) {
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let ready = Arc::new(AtomicBool::new(false));
-    install_metrics(&config, Arc::clone(&ready), shutdown_rx.clone());
+    let cluster_ready = Arc::new(AtomicBool::new(!config.cluster_enabled));
+    install_metrics(
+        &config,
+        Arc::clone(&ready),
+        Arc::clone(&cluster_ready),
+        shutdown_rx.clone(),
+    );
     let tls_acceptor = load_tls(&config);
-    let (store, flush_handle) = build_store(&config, shutdown_rx);
+    let (store, flush_handle) = build_store(&config, cluster_ready, shutdown_rx);
 
     let hub = pubsub::new_hub();
     let addr = config.listen_addr();
@@ -713,6 +971,9 @@ async fn run_tokio_server(config: config::Config) {
 #[tokio::main]
 async fn main() {
     maybe_run_healthcheck();
+    maybe_run_cluster_init();
+    maybe_run_rebalance();
+    maybe_run_rebalance();
     init_tracing();
     let config = load_config();
     store::set_shared_values(config.shared_values);
