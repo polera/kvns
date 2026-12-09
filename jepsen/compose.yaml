@@ -1,0 +1,157 @@
+x-db-image: &db-image kvns-jepsen-db:${KVNS_JEPSEN_IMAGE_TAG:-local}
+
+x-db: &db
+  image: *db-image
+  init: true
+  depends_on:
+    ssh-keygen:
+      condition: service_completed_successfully
+  cap_add:
+    - NET_ADMIN
+  command:
+    - /bin/sh
+    - -ec
+    - |
+      ssh-keygen -A
+      address=$$(getent ahostsv4 "$$JEPSEN_SSH_HOST" | awk 'NR == 1 {print $$1}')
+      test -n "$$address"
+      exec /usr/sbin/sshd -D -e -o "ListenAddress=$$address"
+  healthcheck:
+    test: ["CMD-SHELL", "ss -Hlt 'sport = :22' | grep -q LISTEN"]
+    interval: 2s
+    timeout: 2s
+    retries: 30
+
+services:
+  ssh-keygen:
+    image: *db-image
+    build:
+      context: ..
+      dockerfile: jepsen/Dockerfile.db
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        key=/run/jepsen/ssh/id_rsa
+        if [ ! -s "$$key" ]; then
+          rm -f "$$key.pub"
+          ssh-keygen -q -t rsa -b 3072 -m PEM -N '' -f "$$key"
+        fi
+        ssh-keygen -y -f "$$key" > /run/jepsen/ssh-public/authorized_keys
+    network_mode: none
+    volumes:
+      - ssh-private:/run/jepsen/ssh
+      - ssh-public:/run/jepsen/ssh-public
+
+  db1:
+    <<: *db
+    environment:
+      JEPSEN_SSH_HOST: db1-ssh
+    volumes:
+      - db1-data:/data
+      - ssh-public:/run/jepsen/ssh-public:ro
+    networks:
+      control:
+        aliases: [db1-ssh]
+      data:
+        aliases: [db1-data]
+
+  db2:
+    <<: *db
+    profiles: [cluster]
+    environment:
+      JEPSEN_SSH_HOST: db2-ssh
+    volumes:
+      - db2-data:/data
+      - ssh-public:/run/jepsen/ssh-public:ro
+    networks:
+      control:
+        aliases: [db2-ssh]
+      data:
+        aliases: [db2-data]
+
+  db3:
+    <<: *db
+    profiles: [cluster]
+    environment:
+      JEPSEN_SSH_HOST: db3-ssh
+    volumes:
+      - db3-data:/data
+      - ssh-public:/run/jepsen/ssh-public:ro
+    networks:
+      control:
+        aliases: [db3-ssh]
+      data:
+        aliases: [db3-data]
+
+  db4:
+    <<: *db
+    profiles: [ha]
+    environment:
+      JEPSEN_SSH_HOST: db4-ssh
+    volumes:
+      - db4-data:/data
+      - ssh-public:/run/jepsen/ssh-public:ro
+    networks:
+      control:
+        aliases: [db4-ssh]
+      data:
+        aliases: [db4-data]
+
+  db5:
+    <<: *db
+    profiles: [ha]
+    environment:
+      JEPSEN_SSH_HOST: db5-ssh
+    volumes:
+      - db5-data:/data
+      - ssh-public:/run/jepsen/ssh-public:ro
+    networks:
+      control:
+        aliases: [db5-ssh]
+      data:
+        aliases: [db5-data]
+
+  db6:
+    <<: *db
+    profiles: [ha]
+    environment:
+      JEPSEN_SSH_HOST: db6-ssh
+    volumes:
+      - db6-data:/data
+      - ssh-public:/run/jepsen/ssh-public:ro
+    networks:
+      control:
+        aliases: [db6-ssh]
+      data:
+        aliases: [db6-data]
+
+  runner:
+    build:
+      context: ..
+      dockerfile: jepsen/Dockerfile.runner
+    init: true
+    depends_on:
+      db1:
+        condition: service_healthy
+    volumes:
+      - ./store:/work/jepsen/store
+      - ssh-private:/run/jepsen/ssh:ro
+    networks:
+      - control
+      - data
+
+networks:
+  control:
+    internal: true
+  data:
+    internal: true
+
+volumes:
+  ssh-private:
+  ssh-public:
+  db1-data:
+  db2-data:
+  db3-data:
+  db4-data:
+  db5-data:
+  db6-data:

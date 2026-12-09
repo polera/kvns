@@ -1,0 +1,18 @@
+FROM rust:1-bookworm AS builder
+
+WORKDIR /app
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+COPY benches ./benches
+RUN cargo build --release --locked
+
+FROM debian:bookworm-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates iproute2 iptables iputils-ping openssh-server procps psmisc redis-tools sudo \
+    && rm -rf /var/lib/apt/lists/* /etc/ssh/ssh_host_* \
+    && mkdir -p /run/sshd /data \
+    && printf '%s\n' 'PermitRootLogin prohibit-password' 'AuthenticationMethods publickey' 'PasswordAuthentication no' 'KbdInteractiveAuthentication no' 'DisableForwarding yes' 'AuthorizedKeysFile /run/jepsen/ssh-public/authorized_keys' > /etc/ssh/sshd_config.d/jepsen.conf
+COPY --from=builder /app/target/release/kvns /usr/local/bin/kvns
+
+EXPOSE 22 6480 7480 9090

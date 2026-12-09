@@ -1,4 +1,4 @@
-{{- if and (eq .Values.mode "cluster") .Values.cluster.autoInit.enabled }}
+{{- if and (eq .Values.mode "cluster") (not .Values.raft.enabled) .Values.cluster.autoInit.enabled }}
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -40,10 +40,6 @@ spec:
             - --cluster-init
             - --nodes
             - {{ include "kvns.clusterNodesArg" . | quote }}
-            {{- if gt (int .Values.cluster.replicasPerShard) 0 }}
-            - --replicas-per-shard
-            - {{ .Values.cluster.replicasPerShard | quote }}
-            {{- end }}
           env:
             {{- if .Values.auth.enabled }}
             - name: KVNS_REQUIREPASS

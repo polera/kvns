@@ -1,0 +1,54 @@
+x-raft-node: &raft-node
+  image: kvns:local-raft
+  restart: unless-stopped
+  networks: [raft]
+
+x-raft-env: &raft-env
+  KVNS_CLUSTER_ENABLED: "true"
+  KVNS_RAFT_CONFIG: /etc/kvns/raft.json
+  KVNS_RAFT_LISTEN: 0.0.0.0:7480
+  KVNS_RAFT_TOKEN: ${KVNS_RAFT_TOKEN:?Set KVNS_RAFT_TOKEN to a random secret}
+  KVNS_DATA_DIR: /data/raft-node
+
+services:
+  raft1:
+    <<: *raft-node
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      <<: *raft-env
+      KVNS_RAFT_NODE_ID: "1"
+    volumes:
+      - raft1-data:/data
+      - ./raft.local.json:/etc/kvns/raft.json:ro
+    ports:
+      - "127.0.0.1:6481:6480"
+  raft2:
+    <<: *raft-node
+    environment:
+      <<: *raft-env
+      KVNS_RAFT_NODE_ID: "2"
+    volumes:
+      - raft2-data:/data
+      - ./raft.local.json:/etc/kvns/raft.json:ro
+    ports:
+      - "127.0.0.1:6482:6480"
+  raft3:
+    <<: *raft-node
+    environment:
+      <<: *raft-env
+      KVNS_RAFT_NODE_ID: "3"
+    volumes:
+      - raft3-data:/data
+      - ./raft.local.json:/etc/kvns/raft.json:ro
+    ports:
+      - "127.0.0.1:6483:6480"
+
+networks:
+  raft:
+
+volumes:
+  raft1-data:
+  raft2-data:
+  raft3-data:

@@ -5,7 +5,8 @@ use crate::auth::AuthConfig;
 use crate::resp::RespLimits;
 use crate::store::Store;
 
-use crate::commands::{ConnState, dispatch, encode_pubsub_message};
+use crate::commands::{ConnState, dispatch, dispatch_consensus, encode_pubsub_message};
+use crate::consensus::Consensus;
 use crate::pubsub::{PubSubHub, PubSubMessage};
 use crate::resp::{ArgBuf, parse_resp_sync};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -106,8 +107,21 @@ pub async fn handle_connection<S>(
     stream: S,
     store: Store,
     limits: ServerLimits,
+    permit: OwnedSemaphorePermit,
+    hub: PubSubHub,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    handle_connection_with_backend(stream, store, limits, permit, hub, None).await;
+}
+
+pub async fn handle_connection_with_backend<S>(
+    stream: S,
+    store: Store,
+    limits: ServerLimits,
     _permit: OwnedSemaphorePermit,
     hub: PubSubHub,
+    consensus: Option<Arc<Consensus>>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -140,7 +154,13 @@ pub async fn handle_connection<S>(
                     if args.is_empty() {
                         continue;
                     }
-                    let (response, quit) = dispatch(args.as_slice(), &store, &mut conn, &hub).await;
+                    let (response, quit) = match consensus.as_deref() {
+                        Some(backend) => {
+                            dispatch_consensus(args.as_slice(), backend, &store, &mut conn, &hub)
+                                .await
+                        }
+                        None => dispatch(args.as_slice(), &store, &mut conn, &hub).await,
+                    };
                     if pubsub_rx.is_none() {
                         pubsub_rx = conn.pubsub_rx_slot.take();
                     }

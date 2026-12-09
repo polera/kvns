@@ -1,0 +1,14 @@
+{
+  "cluster_id": "kvns-local",
+  "shards": [
+    {
+      "start": 0,
+      "end": 16383,
+      "voters": {
+        "1": {"resp": "127.0.0.1:6481", "rpc": "http://raft1:7480"},
+        "2": {"resp": "127.0.0.1:6482", "rpc": "http://raft2:7480"},
+        "3": {"resp": "127.0.0.1:6483", "rpc": "http://raft3:7480"}
+      }
+    }
+  ]
+}

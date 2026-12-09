@@ -45,7 +45,6 @@ standalone:
 
 cluster:
   nodes: 3
-  replicasPerShard: 0
   autoInit:
     enabled: true
     ttlSecondsAfterFinished: 300
@@ -54,17 +53,17 @@ cluster:
     batchKeys: 128
     rateLimitBytes: 0
 
-controller:
+raft:
   enabled: false
-  pollIntervalMs: 1000
-  probeTimeoutMs: 1000
-  failoverThreshold: 3
-  autoRebalance: false
-  metricsPort: 9090
-  resources: {}
-  nodeSelector: {}
-  tolerations: []
-  affinity: {}
+  shards: 1
+  existingSecret: ""
+  tokenKey: raft-token
+  tls:
+    enabled: false
+    existingSecret: ""
+    caFilename: ca.crt
+    certFilename: tls.crt
+    keyFilename: tls.key
 
 config:
   port: 6480

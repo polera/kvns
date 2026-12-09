@@ -1,6 +1,4 @@
-{{- if not (or (eq .Values.mode "standalone") (eq .Values.mode "cluster")) }}
-{{- fail (printf "invalid mode %q: expected \"standalone\" or \"cluster\"" .Values.mode) }}
-{{- end }}
+{{- include "kvns.validate" . }}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -41,6 +39,14 @@ spec:
         - name: kvns
           image: {{ include "kvns.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- if .Values.raft.enabled }}
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              ordinal=${POD_NAME##*-}
+              export KVNS_RAFT_NODE_ID=$((ordinal + 1))
+              exec kvns
+          {{- end }}
           {{- with .Values.securityContext }}
           securityContext:
             {{- toYaml . | nindent 12 }}
@@ -52,6 +58,11 @@ spec:
             - name: metrics
               containerPort: {{ .Values.config.metricsPort }}
               protocol: TCP
+            {{- if .Values.raft.enabled }}
+            - name: raft
+              containerPort: 7480
+              protocol: TCP
+            {{- end }}
           env:
             - name: POD_NAME
               valueFrom:
@@ -122,6 +133,25 @@ spec:
             {{- if eq .Values.mode "cluster" }}
             - name: KVNS_CLUSTER_ENABLED
               value: "true"
+            {{- if .Values.raft.enabled }}
+            - name: KVNS_RAFT_CONFIG
+              value: "/etc/kvns/raft/config.json"
+            - name: KVNS_RAFT_LISTEN
+              value: "0.0.0.0:7480"
+            - name: KVNS_RAFT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "raft.existingSecret is required when raft.enabled is true" .Values.raft.existingSecret | quote }}
+                  key: {{ required "raft.tokenKey is required when raft.enabled is true" .Values.raft.tokenKey | quote }}
+            {{- if .Values.raft.tls.enabled }}
+            - name: KVNS_RAFT_TLS_CA
+              value: "/etc/kvns/raft-tls/{{ .Values.raft.tls.caFilename }}"
+            - name: KVNS_RAFT_TLS_CERT
+              value: "/etc/kvns/raft-tls/{{ .Values.raft.tls.certFilename }}"
+            - name: KVNS_RAFT_TLS_KEY
+              value: "/etc/kvns/raft-tls/{{ .Values.raft.tls.keyFilename }}"
+            {{- end }}
+            {{- else }}
             - name: KVNS_CLUSTER_NODE_ID
               value: "$(POD_NAME)"
             - name: KVNS_CLUSTER_ANNOUNCE_IP
@@ -133,6 +163,7 @@ spec:
             {{- if gt (int64 .Values.cluster.migration.rateLimitBytes) 0 }}
             - name: KVNS_MIGRATION_RATE_LIMIT_BYTES
               value: {{ int64 .Values.cluster.migration.rateLimitBytes | quote }}
+            {{- end }}
             {{- end }}
             {{- end }}
             {{- if .Values.auth.enabled }}
@@ -196,6 +227,16 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /data
+            {{- if .Values.raft.enabled }}
+            - name: raft-config
+              mountPath: /etc/kvns/raft
+              readOnly: true
+            {{- if .Values.raft.tls.enabled }}
+            - name: raft-tls
+              mountPath: /etc/kvns/raft-tls
+              readOnly: true
+            {{- end }}
+            {{- end }}
             {{- if .Values.tls.enabled }}
             - name: tls
               mountPath: /etc/kvns/tls
@@ -209,6 +250,16 @@ spec:
         {{- if not .Values.persistence.enabled }}
         - name: data
           emptyDir: {}
+        {{- end }}
+        {{- if .Values.raft.enabled }}
+        - name: raft-config
+          configMap:
+            name: {{ include "kvns.raftConfigName" . }}
+        {{- if .Values.raft.tls.enabled }}
+        - name: raft-tls
+          secret:
+            secretName: {{ include "kvns.raftTlsSecretName" . | quote }}
+        {{- end }}
         {{- end }}
         {{- if .Values.tls.enabled }}
         - name: tls

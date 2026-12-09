@@ -4,7 +4,7 @@ pub mod cluster;
 pub mod cold;
 pub mod commands;
 pub mod config;
-pub mod controller;
+pub mod consensus;
 pub mod migration;
 pub mod persist;
 pub mod pubsub;

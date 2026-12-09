@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::sync::Arc;
 
 use super::ConnState;
 use crate::cluster::{CLUSTER_SLOTS, NodeRole, SlotMigration, key_slot};
@@ -279,11 +278,22 @@ pub(super) async fn cmd_clusterx(
             } else {
                 false
             };
-            match store.cluster().set_nodes(&nodes_str, epoch, force) {
-                Ok(()) => {
-                    sync_replication_from_topology(store);
-                    resp_ok()
+            match crate::cluster::parse_nodes_str(&nodes_str, epoch) {
+                Ok(topology)
+                    if topology
+                        .nodes
+                        .values()
+                        .any(|node| node.role == NodeRole::Replica) =>
+                {
+                    return resp_err(
+                        "legacy cluster mode does not support replica nodes; configure KVNS_RAFT_CONFIG for replicated clusters",
+                    );
                 }
+                Ok(_) => {}
+                Err(e) => return resp_err(&e),
+            }
+            match store.cluster().set_nodes(&nodes_str, epoch, force) {
+                Ok(()) => resp_ok(),
                 Err(e) => resp_err(&e),
             }
         }
@@ -470,50 +480,5 @@ fn format_wire_key(ns: &str, key: &str) -> String {
         key.to_string()
     } else {
         format!("{ns}/{key}")
-    }
-}
-
-fn sync_replication_from_topology(store: &Store) {
-    let topo = store.cluster().topology_snapshot();
-    let my_id = store.cluster().node_id();
-    let Some(me) = topo.nodes.get(&my_id) else {
-        return;
-    };
-    match me.role {
-        NodeRole::Primary => {
-            if matches!(
-                store.replication().role(),
-                crate::replication::RoleInfo::Replica { .. }
-            ) {
-                store.replication().promote_to_master();
-            }
-        }
-        NodeRole::Replica => {
-            if let Some(pid) = me.primary_id.as_deref()
-                && let Some(primary) = topo.nodes.get(pid)
-            {
-                let already_same = matches!(
-                    store.replication().role(),
-                    crate::replication::RoleInfo::Replica { ref host, port, .. }
-                        if host == &primary.host && port == primary.port
-                );
-                if !already_same {
-                    let auth = std::env::var("KVNS_REPLICA_AUTH")
-                        .ok()
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| {
-                            std::env::var("KVNS_REQUIREPASS")
-                                .ok()
-                                .filter(|s| !s.is_empty())
-                        });
-                    store.replication().set_replica_of(
-                        Arc::clone(store),
-                        primary.host.clone(),
-                        primary.port,
-                        auth,
-                    );
-                }
-            }
-        }
     }
 }

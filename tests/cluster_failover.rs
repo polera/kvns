@@ -1,12 +1,9 @@
 use std::io;
+use std::process::Command;
 use std::sync::Arc;
-use std::time::Duration;
 
 use kvns::auth::AuthConfig;
-use kvns::cluster::{NodeRole, key_slot};
-use kvns::controller::{Controller, ControllerConfig};
 use kvns::pubsub;
-use kvns::rebalance::{ClusterInitNode, run_cluster_init_with_replicas};
 use kvns::resp::RespLimits;
 use kvns::server::{ServerLimits, handle_connection};
 use kvns::store::StoreShards;
@@ -22,8 +19,8 @@ struct TestNode {
 }
 
 impl TestNode {
-    async fn start_on_port(id: &str, bind_port: u16) -> Self {
-        let listener = TcpListener::bind(("127.0.0.1", bind_port)).await.unwrap();
+    async fn start(id: &str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let store = Arc::new(StoreShards::new(64 * 1024 * 1024, 4));
         store.cluster().configure(
@@ -62,16 +59,6 @@ impl TestNode {
             task,
         }
     }
-
-    async fn start(id: &str) -> Self {
-        Self::start_on_port(id, 0).await
-    }
-
-    fn stop(self) -> u16 {
-        let port = self.port;
-        self.task.abort();
-        port
-    }
 }
 
 impl Drop for TestNode {
@@ -104,13 +91,7 @@ async fn read_reply(reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>) -> i
         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof"));
     }
     let trimmed = line.trim_end_matches(['\r', '\n']);
-    if let Some(s) = trimmed.strip_prefix('+') {
-        Ok(s.to_string())
-    } else if let Some(s) = trimmed.strip_prefix(':') {
-        Ok(s.to_string())
-    } else if let Some(e) = trimmed.strip_prefix('-') {
-        Ok(format!("ERR:{e}"))
-    } else if let Some(len_s) = trimmed.strip_prefix('$') {
+    if let Some(len_s) = trimmed.strip_prefix('$') {
         let len: i64 = len_s.parse().unwrap();
         if len < 0 {
             return Ok("NIL".to_string());
@@ -125,162 +106,95 @@ async fn read_reply(reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>) -> i
     }
 }
 
-async fn routed_cmd(seed_port: u16, parts: &[&str]) -> String {
-    let mut port = seed_port;
-    for _ in 0..8 {
-        let reply = send_raw(port, parts).await.unwrap();
-        if let Some(moved) = reply.strip_prefix("ERR:MOVED ") {
-            let addr = moved.split_whitespace().nth(1).unwrap();
-            port = addr.rsplit_once(':').unwrap().1.parse().unwrap();
-            continue;
-        }
-        return reply;
-    }
-    panic!("too many redirects for {parts:?}");
+#[test]
+fn legacy_controller_cli_is_rejected() {
+    let output = Command::new(env!("CARGO_BIN_EXE_kvns"))
+        .arg("--controller")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--controller is no longer supported"));
+    assert!(stderr.contains("KVNS_RAFT_CONFIG"));
+}
+
+#[test]
+fn legacy_cluster_init_rejects_replicas() {
+    let output = Command::new(env!("CARGO_BIN_EXE_kvns"))
+        .args(["--cluster-init", "--replicas-per-shard", "1"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--replicas-per-shard must be 0"));
+    assert!(stderr.contains("KVNS_RAFT_CONFIG"));
 }
 
 #[tokio::test]
-async fn controller_auto_failover_and_stale_primary_rejoin() {
-    let p0 = TestNode::start("node0").await;
-    let p1 = TestNode::start("node1").await;
-    let p2 = TestNode::start("node2").await;
-    let r0 = TestNode::start("node3").await;
-    let r1 = TestNode::start("node4").await;
-    let r2 = TestNode::start("node5").await;
-
-    let init_nodes = vec![
-        ClusterInitNode {
-            id: p0.id.clone(),
-            connect_host: "127.0.0.1".to_string(),
-            announce_host: "127.0.0.1".to_string(),
-            port: p0.port,
-        },
-        ClusterInitNode {
-            id: p1.id.clone(),
-            connect_host: "127.0.0.1".to_string(),
-            announce_host: "127.0.0.1".to_string(),
-            port: p1.port,
-        },
-        ClusterInitNode {
-            id: p2.id.clone(),
-            connect_host: "127.0.0.1".to_string(),
-            announce_host: "127.0.0.1".to_string(),
-            port: p2.port,
-        },
-        ClusterInitNode {
-            id: r0.id.clone(),
-            connect_host: "127.0.0.1".to_string(),
-            announce_host: "127.0.0.1".to_string(),
-            port: r0.port,
-        },
-        ClusterInitNode {
-            id: r1.id.clone(),
-            connect_host: "127.0.0.1".to_string(),
-            announce_host: "127.0.0.1".to_string(),
-            port: r1.port,
-        },
-        ClusterInitNode {
-            id: r2.id.clone(),
-            connect_host: "127.0.0.1".to_string(),
-            announce_host: "127.0.0.1".to_string(),
-            port: r2.port,
-        },
-    ];
-
-    let initialized = run_cluster_init_with_replicas(&init_nodes, 1, None)
-        .await
-        .expect("cluster init");
-    assert!(initialized);
-
-    let mut p0_keys = Vec::new();
-    for i in 0..200 {
-        let key = format!("ha/key-{i}");
-        let slot = key_slot(key.as_bytes());
-        if slot <= 5461 {
-            let val = format!("val-{i}");
-            assert_eq!(routed_cmd(p1.port, &["SET", &key, &val]).await, "OK");
-            p0_keys.push((key, val));
-            if p0_keys.len() >= 15 {
-                break;
-            }
-        }
-    }
-    assert_eq!(p0_keys.len(), 15);
-
-    let acked = send_raw(p0.port, &["WAIT", "1", "3000"]).await.unwrap();
-    assert_eq!(acked, "1");
-
-    let mut controller = Controller::new(ControllerConfig {
-        seeds: vec![
-            ("127.0.0.1".to_string(), p0.port),
-            ("127.0.0.1".to_string(), p1.port),
-            ("127.0.0.1".to_string(), p2.port),
-        ],
-        auth: None,
-        poll_interval: Duration::from_millis(50),
-        probe_timeout: Duration::from_millis(500),
-        failover_threshold: 3,
-        auto_rebalance: false,
-    });
-
-    let initial = controller.reconcile_once().await;
-    assert_eq!(initial.healthy_nodes, 6);
-    assert_eq!(initial.unhealthy_nodes, 0);
-    assert_eq!(initial.epoch, 1);
-
-    let p0_port = p0.stop();
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
-    let s1 = controller.reconcile_once().await;
-    assert_eq!(s1.failovers_triggered, 0);
-    let s2 = controller.reconcile_once().await;
-    assert_eq!(s2.failovers_triggered, 0);
-    let s3 = controller.reconcile_once().await;
-    assert_eq!(s3.failovers_triggered, 1);
-    assert_eq!(s3.epoch, 2);
-
-    let topo = controller.known_topology().expect("topology known");
-    assert_eq!(topo.nodes["node3"].role, NodeRole::Primary);
-    assert_eq!(topo.nodes["node0"].role, NodeRole::Replica);
-    assert_eq!(topo.nodes["node0"].primary_id.as_deref(), Some("node3"));
-
-    for (key, val) in &p0_keys {
-        assert_eq!(routed_cmd(p1.port, &["GET", key]).await, *val);
-    }
-
-    let post_failover_key = &p0_keys[0].0;
-    assert_eq!(
-        routed_cmd(p1.port, &["SET", post_failover_key, "after-failover"]).await,
-        "OK"
-    );
-    assert_eq!(
-        routed_cmd(r0.port, &["GET", post_failover_key]).await,
-        "after-failover"
+async fn legacy_cluster_rejects_async_replication_without_changing_topology() {
+    let p1 = TestNode::start("p1").await;
+    let p2 = TestNode::start("p2").await;
+    let replica = TestNode::start("r1").await;
+    let primary_topology = format!(
+        "p1 127.0.0.1 {} master - 0-8191\np2 127.0.0.1 {} master - 8192-16383",
+        p1.port, p2.port
     );
 
-    let p0_restarted = TestNode::start_on_port("node0", p0_port).await;
-    let rejoin = controller.reconcile_once().await;
-    assert_eq!(rejoin.healthy_nodes, 6);
-    assert_eq!(rejoin.unhealthy_nodes, 0);
-    assert_eq!(rejoin.nodes_reconciled, 1);
-
-    assert_eq!(
-        send_raw(p0_restarted.port, &["CLUSTERX", "VERSION"])
+    for port in [p1.port, p2.port] {
+        let reply = send_raw(port, &["CLUSTERX", "SETNODES", &primary_topology, "1"])
             .await
-            .unwrap(),
-        "2"
+            .unwrap();
+        assert_eq!(reply, "+OK");
+    }
+
+    let replicaof = send_raw(p1.port, &["REPLICAOF", "127.0.0.1", &p2.port.to_string()])
+        .await
+        .unwrap();
+    assert!(replicaof.starts_with("-ERR REPLICAOF is not supported in legacy cluster mode"));
+
+    let slaveof = send_raw(p1.port, &["SLAVEOF", "NO", "ONE"]).await.unwrap();
+    assert!(slaveof.starts_with("-ERR REPLICAOF is not supported in legacy cluster mode"));
+
+    let replica_topology = format!(
+        "{primary_topology}\n{} 127.0.0.1 {} slave p1",
+        replica.id, replica.port
+    );
+    let rejected = send_raw(
+        p1.port,
+        &["CLUSTERX", "SETNODES", &replica_topology, "2", "FORCE"],
+    )
+    .await
+    .unwrap();
+    assert!(rejected.starts_with("-ERR legacy cluster mode does not support replica nodes"));
+    let rejected_local_replica = send_raw(
+        replica.port,
+        &[
+            "CLUSTERX",
+            "SETNODES",
+            &replica_topology.replace("slave", "REPLICA"),
+            "1",
+        ],
+    )
+    .await
+    .unwrap();
+    assert!(
+        rejected_local_replica
+            .starts_with("-ERR legacy cluster mode does not support replica nodes")
     );
 
-    let acked_after = send_raw(r0.port, &["WAIT", "1", "3000"]).await.unwrap();
-    assert_eq!(acked_after, "1");
-    let r0_dbsize = send_raw(r0.port, &["DBSIZE"]).await.unwrap();
-    let p0_dbsize = send_raw(p0_restarted.port, &["DBSIZE"]).await.unwrap();
-    assert_eq!(p0_dbsize, r0_dbsize);
-    assert_eq!(p0_dbsize, "15");
-    drop(p0_restarted);
-    drop(p1);
-    drop(p2);
-    drop(r0);
-    drop(r1);
-    drop(r2);
+    let version = send_raw(p1.port, &["CLUSTERX", "VERSION"]).await.unwrap();
+    assert_eq!(version, ":1");
+    let replica_version = send_raw(replica.port, &["CLUSTERX", "VERSION"])
+        .await
+        .unwrap();
+    assert_eq!(replica_version, ":0");
+
+    let info = send_raw(p1.port, &["INFO"]).await.unwrap();
+    assert!(info.contains("role:master\r\n"));
+    let replica_info = send_raw(replica.port, &["INFO"]).await.unwrap();
+    assert!(replica_info.contains("role:master\r\n"));
+    let set = send_raw(p1.port, &["SET", "bar", "value"]).await.unwrap();
+    assert_eq!(set, "+OK");
+    let get = send_raw(p1.port, &["GET", "bar"]).await.unwrap();
+    assert_eq!(get, "value");
 }

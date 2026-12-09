@@ -18,3 +18,9 @@ spec:
       port: {{ .Values.config.metricsPort }}
       targetPort: metrics
       protocol: TCP
+    {{- if .Values.raft.enabled }}
+    - name: raft
+      port: 7480
+      targetPort: raft
+      protocol: TCP
+    {{- end }}

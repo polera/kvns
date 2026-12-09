@@ -1,0 +1,13 @@
+{{- if .Values.raft.enabled }}
+{{- include "kvns.validate" . }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "kvns.raftConfigName" . }}
+  labels:
+    {{- include "kvns.labels" . | nindent 4 }}
+immutable: true
+data:
+  config.json: |-
+    {{- include "kvns.raftConfig" . | nindent 4 }}
+{{- end }}

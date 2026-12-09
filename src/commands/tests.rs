@@ -5347,7 +5347,7 @@ async fn wait_command_tracks_connected_replica_acks() {
 }
 
 #[tokio::test]
-async fn cluster_routing_redirects_crossslot_readonly_and_discovery() {
+async fn cluster_routing_redirects_crossslot_and_discovery() {
     let store = make_store();
     let hub = make_hub();
     let mut conn = make_conn();
@@ -5374,7 +5374,6 @@ async fn cluster_routing_redirects_crossslot_readonly_and_discovery() {
     let nodes = "\
 node1 127.0.0.1 6480 master - 0-8191
 node2 127.0.0.1 6481 master - 8192-16383
-node3 127.0.0.1 6482 slave node1
 ";
     let (set_ok, _) = dispatch(
         &args(&["CLUSTERX", "SETNODES", nodes, "1"]),
@@ -5448,7 +5447,7 @@ node3 127.0.0.1 6482 slave node1
 
     let (slots, _) = dispatch(&args(&["CLUSTER", "SLOTS"]), &store, &mut conn, &hub).await;
     let slots_s = String::from_utf8_lossy(&slots);
-    assert!(slots_s.contains("node1") && slots_s.contains("node2") && slots_s.contains("node3"));
+    assert!(slots_s.contains("node1") && slots_s.contains("node2"));
 
     let (shards, _) = dispatch(&args(&["CLUSTER", "SHARDS"]), &store, &mut conn, &hub).await;
     let shards_s = String::from_utf8_lossy(&shards);
@@ -5503,24 +5502,6 @@ node3 127.0.0.1 6482 slave node1
     assert_eq!(&*with_ask, b"$-1\r\n");
     let (after_ask, _) = dispatch(&args(&["GET", "foo"]), &store, &mut conn, &hub).await;
     assert_eq!(&*after_ask, b"-MOVED 12182 127.0.0.1:6481\r\n");
-
-    let (ro_set, _) = dispatch(
-        &args(&["CLUSTERX", "SETNODEID", "node3"]),
-        &store,
-        &mut conn,
-        &hub,
-    )
-    .await;
-    assert_eq!(&*ro_set, b"+OK\r\n");
-    store.cluster().set_slot_migration(5061, None);
-    let (rep_no_ro, _) = dispatch(&args(&["GET", "bar"]), &store, &mut conn, &hub).await;
-    assert_eq!(&*rep_no_ro, b"-MOVED 5061 127.0.0.1:6480\r\n");
-    let (ro_ok, _) = dispatch(&args(&["READONLY"]), &store, &mut conn, &hub).await;
-    assert_eq!(&*ro_ok, b"+OK\r\n");
-    let (rep_read, _) = dispatch(&args(&["GET", "bar"]), &store, &mut conn, &hub).await;
-    assert_eq!(&*rep_read, b"$5\r\nhello\r\n");
-    let (rep_write, _) = dispatch(&args(&["SET", "bar", "nope"]), &store, &mut conn, &hub).await;
-    assert_eq!(&*rep_write, b"-MOVED 5061 127.0.0.1:6480\r\n");
 
     let store2 = make_store();
     store2.cluster().configure(

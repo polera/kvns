@@ -1,10 +1,8 @@
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
-use std::time::Duration;
 
 use kvns::auth::AuthConfig;
-use kvns::cluster::key_slot;
 use kvns::pubsub;
 use kvns::rebalance::run_rebalance;
 use kvns::resp::RespLimits;
@@ -132,25 +130,19 @@ async fn cluster_exec(mut port: u16, parts: &[&str]) -> String {
 }
 
 #[tokio::test]
-async fn cluster_scale_out_rebalance_and_replica_failover() {
+async fn cluster_scale_out_rebalance_preserves_keys() {
     let p1 = TestNode::start("p1").await;
     let p2 = TestNode::start("p2").await;
     let p3 = TestNode::start("p3").await;
-    let r1 = TestNode::start("r1").await;
-    let r2 = TestNode::start("r2").await;
-    let r3 = TestNode::start("r3").await;
 
     let initial_topo = format!(
         "p1 127.0.0.1 {} master - 0-5460\n\
          p2 127.0.0.1 {} master - 5461-10922\n\
-         p3 127.0.0.1 {} master - 10923-16383\n\
-         r1 127.0.0.1 {} slave p1\n\
-         r2 127.0.0.1 {} slave p2\n\
-         r3 127.0.0.1 {} slave p3\n",
-        p1.port, p2.port, p3.port, r1.port, r2.port, r3.port
+         p3 127.0.0.1 {} master - 10923-16383\n",
+        p1.port, p2.port, p3.port
     );
 
-    for port in [p1.port, p2.port, p3.port, r1.port, r2.port, r3.port] {
+    for port in [p1.port, p2.port, p3.port] {
         let res = send_raw(port, &["CLUSTERX", "SETNODES", &initial_topo, "1"])
             .await
             .unwrap();
@@ -166,18 +158,9 @@ async fn cluster_scale_out_rebalance_and_replica_failover() {
         expected.insert(key, val);
     }
 
-    for primary_port in [p1.port, p2.port, p3.port] {
-        let acked = send_raw(primary_port, &["WAIT", "1", "3000"])
-            .await
-            .unwrap();
-        assert_eq!(acked, ":1");
-    }
-
     let p4 = TestNode::start("p4").await;
     let topo_with_p4 = format!("{initial_topo}p4 127.0.0.1 {} master -\n", p4.port);
-    for port in [
-        p1.port, p2.port, p3.port, r1.port, r2.port, r3.port, p4.port,
-    ] {
+    for port in [p1.port, p2.port, p3.port, p4.port] {
         let res = send_raw(port, &["CLUSTERX", "SETNODES", &topo_with_p4, "2"])
             .await
             .unwrap();
@@ -200,58 +183,4 @@ async fn cluster_scale_out_rebalance_and_replica_failover() {
         })
         .count();
     assert_eq!(p4_slots, 4096);
-
-    let p1_key = expected
-        .keys()
-        .find(|k| {
-            let s = key_slot(k.as_bytes());
-            p1.store.cluster().topology_snapshot().slots[s as usize].as_deref() == Some("p1")
-        })
-        .unwrap()
-        .clone();
-
-    let acked = send_raw(p1.port, &["WAIT", "1", "3000"]).await.unwrap();
-    assert_eq!(acked, ":1");
-
-    let mut failover_topo = p1.store.cluster().topology_snapshot();
-    for slot in &mut failover_topo.slots {
-        if slot.as_deref() == Some("p1") {
-            *slot = Some("r1".to_string());
-        }
-    }
-    failover_topo.nodes.remove("p1");
-    if let Some(r1_node) = failover_topo.nodes.get_mut("r1") {
-        r1_node.role = kvns::cluster::NodeRole::Primary;
-        r1_node.primary_id = None;
-    }
-    let failover_epoch = failover_topo.epoch + 10;
-    let failover_nodes = failover_topo.serialize_nodes();
-    let failover_epoch_str = failover_epoch.to_string();
-
-    p1.task.abort();
-    tokio::time::sleep(Duration::from_millis(20)).await;
-
-    for port in [p2.port, p3.port, p4.port, r1.port, r2.port, r3.port] {
-        let res = send_raw(
-            port,
-            &[
-                "CLUSTERX",
-                "SETNODES",
-                &failover_nodes,
-                &failover_epoch_str,
-                "FORCE",
-            ],
-        )
-        .await
-        .unwrap();
-        assert_eq!(res, "+OK");
-    }
-
-    let got_after_failover = cluster_exec(p2.port, &["GET", &p1_key]).await;
-    assert_eq!(got_after_failover, expected[&p1_key]);
-
-    let write_after_failover = cluster_exec(p2.port, &["SET", &p1_key, "after-failover"]).await;
-    assert_eq!(write_after_failover, "+OK");
-    let read_back = cluster_exec(r1.port, &["GET", &p1_key]).await;
-    assert_eq!(read_back, "after-failover");
 }

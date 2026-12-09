@@ -200,10 +200,13 @@ All settings are read from environment variables at startup.
 | `KVNS_MIGRATION_RATE_LIMIT_BYTES` | `0` | Optional per-second byte cap for background slot migration (`0` disables throttling) |
 | `KVNS_INTERNODE_TLS` | `false` | Enable TLS for inter-node replication (`KVNS.SYNC`) and slot migration connections |
 | `KVNS_INTERNODE_CA_CERT` | *(unset)* | Path to PEM CA certificate bundle used to verify peer nodes when `KVNS_INTERNODE_TLS=true` |
-| `KVNS_CONTROLLER_POLL_INTERVAL_MS` | `1000` | Health probe interval in milliseconds for `kvns --controller` |
-| `KVNS_CONTROLLER_PROBE_TIMEOUT_MS` | `1000` | Per-node probe timeout in milliseconds for `kvns --controller` |
-| `KVNS_CONTROLLER_FAILOVER_THRESHOLD` | `3` | Consecutive failed probes before `kvns --controller` promotes a primary's highest-offset replica |
-| `KVNS_CONTROLLER_AUTO_REBALANCE` | `false` | Automatically rebalance slots onto newly added 0-slot primaries in `kvns --controller` |
+| `KVNS_RAFT_CONFIG` | | Path to the shared JSON cluster layout for Raft HA |
+| `KVNS_RAFT_NODE_ID` | | Positive numeric voter ID in the layout |
+| `KVNS_RAFT_LISTEN` | | Private address for incoming Raft RPCs, such as `0.0.0.0:7480` |
+| `KVNS_RAFT_TOKEN` | | Shared Raft peer secret with at least 32 non-space ASCII characters |
+| `KVNS_RAFT_TLS_CA` | | PEM CA bundle for verifying HTTPS Raft peers |
+| `KVNS_RAFT_TLS_CERT` | | PEM server certificate for the Raft RPC listener |
+| `KVNS_RAFT_TLS_KEY` | | PEM private key for the Raft RPC listener |
 
 Examples:
 
@@ -340,11 +343,6 @@ kvns exposes Prometheus metrics and Kubernetes health probes on `http://<KVNS_ME
 | `kvns_cluster_slot_migration_keys_total` | Counter | `direction` | Keys transferred during slot migrations (`out`/`in`) |
 | `kvns_cluster_slot_migration_bytes_total` | Counter | `direction` | Bytes transferred during slot migrations (`out`/`in`) |
 | `kvns_cluster_slot_migration_duration_seconds` | Histogram | `direction` | Individual slot migration duration in seconds (`out`/`in`) |
-| `kvns_controller_nodes_healthy` | Gauge | - | Cluster nodes responding to `kvns --controller` health probes |
-| `kvns_controller_nodes_unhealthy` | Gauge | - | Cluster nodes failing `kvns --controller` health probes |
-| `kvns_controller_failovers_total` | Counter | `result` | Automatic failover attempts (`ok`, `error`, or `skipped`) |
-| `kvns_controller_topology_reconciles_total` | Counter | - | Stale nodes reconciled with authoritative cluster topology |
-| `kvns_controller_probe_duration_seconds` | Histogram | - | Duration of a full controller probe cycle in seconds |
 
 Per-namespace gauges are created on first write and are set to `0` when the last key in a namespace is removed.
 
@@ -388,12 +386,15 @@ helm install kvns ./charts/kvns --namespace cache --create-namespace \
   --set mode=cluster \
   --set cluster.nodes=3
 
-# 6-node HA cluster (3 primaries + 3 replicas) with automatic failover controller
+# Three-voter Raft HA shard
 helm install kvns ./charts/kvns --namespace cache --create-namespace \
   --set mode=cluster \
-  --set cluster.nodes=6 \
-  --set cluster.replicasPerShard=1 \
-  --set controller.enabled=true
+  --set raft.enabled=true \
+  --set raft.shards=1 \
+  --set raft.existingSecret=kvns-raft
+
+# Enable encrypted Raft peer traffic with a CA and server certificate secret
+# Add --set raft.tls.enabled=true --set raft.tls.existingSecret=kvns-raft-tls
 
 # Cluster with auth, TLS, inter-node TLS, and Prometheus ServiceMonitor
 helm install kvns ./charts/kvns --namespace cache --create-namespace \
@@ -416,11 +417,9 @@ Assign the initial topology across all nodes with `CLUSTERX SETNODES`:
 TOPO=$(cat <<'EOF'
 node1 127.0.0.1 6480 master - 0-8191
 node2 127.0.0.1 6481 master - 8192-16383
-node3 127.0.0.1 6482 slave node1
-node4 127.0.0.1 6483 slave node2
 EOF
 )
-for port in 6480 6481 6482 6483; do
+for port in 6480 6481; do
   redis-cli -p "$port" CLUSTERX SETNODES "$TOPO" 1
 done
 ```
@@ -439,13 +438,23 @@ To drain all slots off a primary before removing it from the cluster:
 kvns --rebalance --seed 127.0.0.1:6480 --drain node2
 ```
 
-To run the automated failover and topology reconciliation controller:
+### Raft high availability
+
+A Raft shard elects its own leader, confirms reads with a majority of its voters, and commits writes through a majority. A three-voter shard can continue after losing one voter. An isolated old leader cannot acknowledge a new write or serve a stale read. A `TRYAGAIN` response means the operation may still commit, so do not blindly retry non-idempotent commands such as `INCR`.
 
 ```sh
-kvns --controller --seeds 127.0.0.1:6480,127.0.0.1:6481,127.0.0.1:6482
+export KVNS_RAFT_TOKEN=$(openssl rand -hex 32)
+make raft-up
+redis-cli -c -p 6481 SET counter 0
+redis-cli -c -p 6482 INCR counter
+make raft-down
 ```
 
-The controller monitors cluster health, automatically promotes the highest-offset healthy replica when a primary fails `KVNS_CONTROLLER_FAILOVER_THRESHOLD` consecutive probes, reconciles recovered primaries back as replicas without split-brain, and exposes `/healthz`, `/readyz`, and `/metrics` on `KVNS_METRICS_PORT`.
+For your own topology, start from `raft.local.json`. Give each shard a contiguous slot range and an odd number of voters, at least three. Share the layout and peer token across all voters, assign each process its own ID and persistent data directory, and put voters in separate failure domains. Use HTTPS RPC origins with `KVNS_RAFT_TLS_CA`, `KVNS_RAFT_TLS_CERT`, and `KVNS_RAFT_TLS_KEY` to protect the bearer token and replicated data in transit. The certificate must cover the hostname in the voter's RPC origin. Use plain HTTP only on private trusted networks, such as the local Compose setup. Configure client RESP TLS separately.
+
+Keep each voter's disk across restarts. Do not start a voter with a blank or rolled-back disk under an existing node ID. If a disk cannot be recovered, copy data from the surviving quorum into a fresh cluster. Static membership also means endpoint, slot, and membership changes require a new cluster. Move existing data explicitly when upgrading from the legacy controller and replica topologies.
+
+The Raft data commands are `GET`, `SET` without options, single-key `DEL`, `INCR`, `INCRBY`, and `CAS key [expected] value`. `CAS` returns `1` if it replaces the expected value (or creates an absent key when `expected` is omitted), otherwise `0`. Reads use quorum-confirmed read indexes and applied state without appending log entries. The regular memory limits, namespace quotas, and eviction policies do not apply to the Raft state machine. Snapshots are buffered in memory without a size cap and installation can require multiple times the shard's data size, so size each voter for its shard's snapshots as well as its workload. Use primary-only cluster mode for online slot migration and the broader Redis command set.
 
 ## Quick smoke test
 
@@ -475,6 +484,19 @@ cargo test
 make lint
 make fmt-check
 ```
+
+### Jepsen
+
+Run the containerized single-node, slot migration, and Raft HA tests with Docker Compose:
+
+```sh
+make jepsen-smoke
+make jepsen-migration
+make jepsen-ha
+make jepsen-down
+```
+
+Podman users can set `JEPSEN_COMPOSE='podman compose'`. The harness uses isolated test networks, disposable volumes, and network administration capabilities for fault injection. `jepsen-down` removes those volumes; keep `jepsen/store/` to inspect histories, checker results, and node logs. Set `JEPSEN_SEED` and `JEPSEN_TIME` to vary runs. The crash test uses `SIGKILL`, not a simulated power failure. The HA test isolates a Raft leader from its peers while keeping it reachable by clients. Jepsen reports incomplete fault coverage as inconclusive.
 
 ## Benchmarking
 

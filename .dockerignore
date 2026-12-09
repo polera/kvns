@@ -2,3 +2,5 @@ target/
 .git/
 .github/
 dist/
+jepsen/store/
+jepsen/target/
