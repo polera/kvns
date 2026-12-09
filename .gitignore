@@ -6,3 +6,7 @@ ELEGANCE*
 AGENTS.md
 *_PLAN.md
 /kvns-data
+/jepsen/store
+/jepsen/target
+/jepsen/.lein-failures
+/jepsen/.cpcache

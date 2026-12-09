@@ -3,10 +3,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(all(feature = "jemalloc", unix))]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 #[cfg(target_os = "linux")]
 use kvns::uring_server;
 use kvns::{
-    admin_http, auth, cold, commands, config, controller, persist, pubsub, rebalance, resp, server,
+    admin_http, auth, cold, commands, config, consensus, persist, pubsub, rebalance, resp, server,
     store, tls,
 };
 
@@ -99,7 +103,6 @@ fn maybe_run_cluster_init() {
     }
     let mut nodes_spec = String::new();
     let mut announce_ip: Option<String> = None;
-    let mut replicas_per_shard: usize = 0;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -119,7 +122,12 @@ fn maybe_run_cluster_init() {
                     eprintln!("invalid --replicas-per-shard value: {}", args[i + 1]);
                     std::process::exit(1);
                 };
-                replicas_per_shard = n;
+                if n != 0 {
+                    eprintln!(
+                        "--replicas-per-shard must be 0 for legacy cluster initialization; configure KVNS_RAFT_CONFIG for replicated clusters"
+                    );
+                    std::process::exit(1);
+                }
                 i += 2;
             }
             _ => i += 1,
@@ -161,11 +169,7 @@ fn maybe_run_cluster_init() {
         .enable_all()
         .build()
         .expect("failed to build tokio runtime");
-    match rt.block_on(rebalance::run_cluster_init_with_replicas(
-        &nodes,
-        replicas_per_shard,
-        auth.as_deref(),
-    )) {
+    match rt.block_on(rebalance::run_cluster_init(&nodes, auth.as_deref())) {
         Ok(true) => {
             println!("cluster initialized across {} nodes", nodes.len());
             std::process::exit(0);
@@ -182,139 +186,12 @@ fn maybe_run_cluster_init() {
 }
 
 fn maybe_run_controller() {
-    let args: Vec<String> = std::env::args().collect();
-    if !args.iter().any(|a| a == "--controller") {
-        return;
-    }
-    init_tracing();
-
-    let mut seeds_spec = std::env::var("KVNS_CONTROLLER_SEEDS").unwrap_or_default();
-    let mut i = 1;
-    while i < args.len() {
-        if args[i] == "--seeds" && i + 1 < args.len() {
-            seeds_spec = args[i + 1].clone();
-            i += 2;
-        } else {
-            i += 1;
-        }
-    }
-    let mut seeds = Vec::new();
-    for entry in seeds_spec
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let Some((h, p)) = entry.rsplit_once(':') else {
-            eprintln!("invalid --seeds entry (expected host:port): {entry}");
-            std::process::exit(1);
-        };
-        let Ok(port) = p.parse::<u16>() else {
-            eprintln!("invalid port in --seeds entry: {entry}");
-            std::process::exit(1);
-        };
-        seeds.push((h.to_string(), port));
-    }
-    if seeds.is_empty() {
-        eprintln!("--controller requires at least one seed via --seeds or KVNS_CONTROLLER_SEEDS");
+    if std::env::args().any(|a| a == "--controller") {
+        eprintln!(
+            "--controller is no longer supported; configure KVNS_RAFT_CONFIG for replicated cluster failover"
+        );
         std::process::exit(1);
     }
-
-    let auth = std::env::var("KVNS_REPLICA_AUTH")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            std::env::var("KVNS_REQUIREPASS")
-                .ok()
-                .filter(|s| !s.is_empty())
-        });
-    let ctrl_cfg = controller::ControllerConfig::from_env(seeds, auth);
-    let metrics_host = std::env::var("KVNS_METRICS_HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
-    let metrics_port: u16 = std::env::var("KVNS_METRICS_PORT")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(9090);
-    let metrics_addr: SocketAddr = format!("{metrics_host}:{metrics_port}")
-        .parse()
-        .expect("invalid metrics listen address");
-
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("failed to build tokio runtime");
-    rt.block_on(async move {
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let ready = Arc::new(AtomicBool::new(false));
-        let cluster_ready = Arc::new(AtomicBool::new(true));
-        let handle = PrometheusBuilder::new()
-            .install_recorder()
-            .expect("failed to install Prometheus recorder");
-        metrics::describe_gauge!(
-            "kvns_controller_nodes_healthy",
-            "Number of cluster nodes responding to controller health probes"
-        );
-        metrics::describe_gauge!(
-            "kvns_controller_nodes_unhealthy",
-            "Number of cluster nodes failing controller health probes"
-        );
-        metrics::describe_counter!(
-            "kvns_controller_failovers_total",
-            "Total automatic failover attempts by result"
-        );
-        metrics::describe_counter!(
-            "kvns_controller_topology_reconciles_total",
-            "Total stale nodes reconciled with authoritative cluster topology"
-        );
-        metrics::describe_histogram!(
-            "kvns_controller_probe_duration_seconds",
-            "Duration of a full controller probe cycle in seconds"
-        );
-
-        let admin_ready = Arc::clone(&ready);
-        let admin_shutdown = shutdown_rx.clone();
-        tokio::spawn(async move {
-            if let Err(e) = admin_http::serve_admin_http(
-                metrics_addr,
-                handle,
-                admin_ready,
-                cluster_ready,
-                admin_shutdown,
-            )
-            .await
-            {
-                error!(error = %e, addr = %metrics_addr, "controller admin HTTP server failed");
-            }
-        });
-
-        let sig_tx = shutdown_tx.clone();
-        tokio::spawn(async move {
-            #[cfg(unix)]
-            {
-                use tokio::signal::unix::{SignalKind, signal};
-                let mut sigterm =
-                    signal(SignalKind::terminate()).expect("failed to register SIGTERM handler");
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => info!("controller received SIGINT"),
-                    _ = sigterm.recv() => info!("controller received SIGTERM"),
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = tokio::signal::ctrl_c().await;
-            }
-            let _ = sig_tx.send(true);
-        });
-
-        info!(
-            seeds = ?ctrl_cfg.seeds,
-            poll_ms = ctrl_cfg.poll_interval.as_millis() as u64,
-            failover_threshold = ctrl_cfg.failover_threshold,
-            auto_rebalance = ctrl_cfg.auto_rebalance,
-            "kvns controller started"
-        );
-        let mut ctrl = controller::Controller::new(ctrl_cfg);
-        ctrl.run(shutdown_rx, ready).await;
-    });
-    std::process::exit(0);
 }
 
 fn init_tracing() {
@@ -330,10 +207,32 @@ fn init_tracing() {
 /// is invalid (e.g. an unknown `KVNS_EVICTION_POLICY`) so the server never
 /// starts up silently misconfigured.
 fn load_config() -> config::Config {
-    config::Config::from_env().unwrap_or_else(|e| {
+    let config = config::Config::from_env().unwrap_or_else(|e| {
         error!("invalid configuration: {e}");
         std::process::exit(1);
-    })
+    });
+    if consensus::requested() {
+        if !config.cluster_enabled
+            || std::env::var_os("KVNS_DATA_DIR").is_none()
+            || config.data_dir.is_none()
+            || config.persist_path.is_some()
+        {
+            error!("Raft requires cluster mode and KVNS_DATA_DIR, and disables legacy persistence");
+            std::process::exit(1);
+        }
+    } else if config
+        .data_dir
+        .as_ref()
+        .is_some_and(|dir| PathBuf::from(dir).join("raft").exists())
+    {
+        error!("Raft data directory requires KVNS_RAFT_CONFIG");
+        std::process::exit(1);
+    }
+    if config.cluster_enabled && config.replica_of.is_some() {
+        error!("cluster mode does not support asynchronous replicas");
+        std::process::exit(1);
+    }
+    config
 }
 
 fn install_metrics(
@@ -662,11 +561,21 @@ fn build_store(
         store.rebuild_slot_index();
         store.cluster().attach_ready_flag(cluster_ready);
         match store.cluster().load_persisted_topology() {
-            Ok(true) => info!(
-                epoch = store.cluster().epoch(),
-                node_id = %store.cluster().node_id(),
-                "loaded persisted cluster topology"
-            ),
+            Ok(true) => {
+                if store
+                    .cluster()
+                    .topology_snapshot()
+                    .nodes
+                    .values()
+                    .any(|node| node.role == kvns::cluster::NodeRole::Replica)
+                {
+                    error!(
+                        "persisted cluster topology contains asynchronous replicas; cluster HA now requires Raft"
+                    );
+                    std::process::exit(1);
+                }
+                info!(epoch = store.cluster().epoch(), node_id = %store.cluster().node_id(), "loaded persisted cluster topology");
+            }
             Ok(false) => info!(
                 node_id = %store.cluster().node_id(),
                 "cluster mode enabled; awaiting CLUSTERX SETNODES"
@@ -778,8 +687,8 @@ fn main() {
 
     let config = load_config();
     store::set_shared_values(config.shared_values);
-    if config.tls_cert.is_some() {
-        let rt = tokio::runtime::Runtime::new().expect("failed to build Tokio runtime for TLS");
+    if config.tls_cert.is_some() || consensus::requested() {
+        let rt = tokio::runtime::Runtime::new().expect("failed to build Tokio runtime");
         rt.block_on(run_tokio_server(config));
         return;
     }
@@ -974,6 +883,7 @@ fn spawn_accepted_connection(
     permit: tokio::sync::OwnedSemaphorePermit,
     hub: pubsub::PubSubHub,
     tls: Option<tokio_rustls::TlsAcceptor>,
+    consensus: Option<Arc<consensus::Consensus>>,
 ) {
     let _ = stream.set_nodelay(true);
     match tls {
@@ -983,7 +893,10 @@ fn spawn_accepted_connection(
                     Ok(tls_stream) => {
                         metrics::counter!("kvns_tls_handshakes_total", "result" => "ok")
                             .increment(1);
-                        server::handle_connection(tls_stream, store, limits, permit, hub).await;
+                        server::handle_connection_with_backend(
+                            tls_stream, store, limits, permit, hub, consensus,
+                        )
+                        .await;
                     }
                     Err(e) => {
                         metrics::counter!("kvns_tls_handshakes_total", "result" => "error")
@@ -994,8 +907,8 @@ fn spawn_accepted_connection(
             });
         }
         None => {
-            tokio::spawn(server::handle_connection(
-                stream, store, limits, permit, hub,
+            tokio::spawn(server::handle_connection_with_backend(
+                stream, store, limits, permit, hub, consensus,
             ));
         }
     }
@@ -1016,7 +929,29 @@ async fn run_tokio_server(config: config::Config) {
         shutdown_rx.clone(),
     );
     let tls_acceptor = load_tls(&config);
-    let (store, flush_handle) = build_store(&config, cluster_ready, shutdown_rx);
+    let consensus = if consensus::requested() {
+        let path = std::path::Path::new(
+            config
+                .data_dir
+                .as_deref()
+                .expect("validated Raft data directory"),
+        );
+        let raft = consensus::Consensus::from_env(path)
+            .await
+            .unwrap_or_else(|error| {
+                error!(%error, "failed to initialize Raft");
+                std::process::exit(1);
+            });
+        raft.monitor_readiness(Arc::clone(&cluster_ready), shutdown_rx.clone());
+        Some(Arc::new(raft))
+    } else {
+        None
+    };
+    let (store, flush_handle) = if consensus.is_some() {
+        (Arc::new(store::StoreShards::new(0, 1)), None)
+    } else {
+        build_store(&config, cluster_ready, shutdown_rx)
+    };
 
     let hub = pubsub::new_hub();
     let addr = config.listen_addr();
@@ -1054,7 +989,7 @@ async fn run_tokio_server(config: config::Config) {
                             }
                         };
                         let acceptor = tls_acceptor.as_ref().map(|t| t.acceptor());
-                        spawn_accepted_connection(stream, Arc::clone(&store), limits.clone(), permit, hub.clone(), acceptor);
+                        spawn_accepted_connection(stream, Arc::clone(&store), limits.clone(), permit, hub.clone(), acceptor, consensus.clone());
                     }
                     Err(e) => error!(?e, "accept error"),
                 }
@@ -1102,7 +1037,7 @@ async fn run_tokio_server(config: config::Config) {
                             }
                         };
                         let acceptor = tls_acceptor.as_ref().map(|t| t.acceptor());
-                        spawn_accepted_connection(stream, Arc::clone(&store), limits.clone(), permit, hub.clone(), acceptor);
+                        spawn_accepted_connection(stream, Arc::clone(&store), limits.clone(), permit, hub.clone(), acceptor, consensus.clone());
                     }
                     Err(e) => error!(?e, "accept error"),
                 }
@@ -1121,17 +1056,21 @@ async fn run_tokio_server(config: config::Config) {
     if let Some(handle) = flush_handle {
         let _ = handle.await;
     }
-    shutdown_flush(
-        config.data_dir.as_ref(),
-        config.persist_path.as_ref(),
-        &store,
-    )
-    .await;
+    if consensus.is_none() {
+        shutdown_flush(
+            config.data_dir.as_ref(),
+            config.persist_path.as_ref(),
+            &store,
+        )
+        .await;
+    }
+    if let Some(consensus) = consensus {
+        consensus.shutdown().await;
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
-#[tokio::main]
-async fn main() {
+fn main() {
     maybe_run_healthcheck();
     maybe_run_cluster_init();
     maybe_run_rebalance();
@@ -1139,5 +1078,7 @@ async fn main() {
     init_tracing();
     let config = load_config();
     store::set_shared_values(config.shared_values);
-    run_tokio_server(config).await;
+    tokio::runtime::Runtime::new()
+        .expect("failed to build Tokio runtime")
+        .block_on(run_tokio_server(config));
 }

@@ -845,6 +845,51 @@ fn canonical_command_name(cmd: &[u8]) -> &'static str {
     }
 }
 
+pub(crate) async fn dispatch_consensus(
+    args: &[Vec<u8>],
+    consensus: &crate::consensus::Consensus,
+    store: &Store,
+    conn: &mut ConnState,
+    hub: &PubSubHub,
+) -> (std::borrow::Cow<'static, [u8]>, bool) {
+    let Some(name) = args.first() else {
+        return (resp_err("empty command"), false);
+    };
+    let cmd = name.to_ascii_uppercase();
+    let cmd = cmd.as_slice();
+    if cmd == b"HELLO" {
+        return (
+            cmd_hello(args, conn, b"cluster", consensus.role_name()),
+            false,
+        );
+    }
+    if matches!(cmd, b"AUTH" | b"PING" | b"CLIENT" | b"QUIT" | b"RESET") {
+        return dispatch(args, store, conn, hub).await;
+    }
+    if !conn.authenticated {
+        metrics::counter!("kvns_auth_rejections_total", "reason" => "noauth").increment(1);
+        return (resp_err_noauth(), false);
+    }
+    let start = std::time::Instant::now();
+    let response = consensus
+        .dispatch(cmd, args, conn.pinned_namespace.as_deref())
+        .await;
+    let command = if cmd == b"CAS" {
+        "cas"
+    } else {
+        canonical_command_name(cmd)
+    };
+    let status = if response.starts_with(b"-") {
+        "error"
+    } else {
+        "ok"
+    };
+    metrics::counter!("kvns_commands_total", "command" => command, "status" => status).increment(1);
+    metrics::histogram!("kvns_command_duration_seconds", "command" => command)
+        .record(start.elapsed().as_secs_f64());
+    (response, false)
+}
+
 pub async fn dispatch(
     args: &[Vec<u8>],
     store: &Store,
@@ -1027,7 +1072,7 @@ async fn dispatch_inner(
         b"AUTH" => cmd_auth(args, conn),
         b"PING" => resp_pong(),
         b"QUIT" => return (resp_ok(), true),
-        b"HELLO" => cmd_hello(args, store, conn).await,
+        b"HELLO" => cmd_hello(args, conn, b"standalone", b"master"),
         b"RESET" => {
             if let Some(ms) = conn.multi_state.take() {
                 drop(ms);

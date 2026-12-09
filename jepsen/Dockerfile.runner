@@ -1,0 +1,10 @@
+FROM debian:bookworm-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates git leiningen openssh-client redis-tools \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /work/jepsen
+COPY jepsen/project.clj ./
+RUN lein deps
+COPY jepsen/ ./
+CMD ["lein", "run"]

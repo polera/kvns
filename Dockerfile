@@ -6,7 +6,8 @@ COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY benches ./benches
 
-RUN cargo build --release
+ARG CARGO_FLAGS=""
+RUN cargo build --release ${CARGO_FLAGS}
 
 FROM debian:bookworm-slim
 
@@ -26,9 +27,10 @@ ENV KVNS_HOST=0.0.0.0 \
     KVNS_PORT=6480 \
     KVNS_METRICS_HOST=0.0.0.0 \
     KVNS_METRICS_PORT=9090 \
-    KVNS_DATA_DIR=/data/kvns
+    KVNS_DATA_DIR=/data/kvns \
+    _RJEM_MALLOC_CONF=background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0
 
-EXPOSE 6480 9090
+EXPOSE 6480 7480 9090
 
 VOLUME ["/data"]
 

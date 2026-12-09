@@ -14,10 +14,11 @@ use crate::resp::{
 };
 use crate::store::Store;
 
-pub(super) async fn cmd_hello(
+pub(super) fn cmd_hello(
     args: &[Vec<u8>],
-    _store: &Store,
     conn: &mut ConnState,
+    mode: &[u8],
+    role: &[u8],
 ) -> std::borrow::Cow<'static, [u8]> {
     let version: u8 = if args.len() >= 2 {
         match std::str::from_utf8(&args[1])
@@ -90,8 +91,8 @@ pub(super) async fn cmd_hello(
             (b"version".to_vec(), b"7.0.0".to_vec()),
             (b"proto".to_vec(), proto_str.into_bytes()),
             (b"id".to_vec(), id_str.into_bytes()),
-            (b"mode".to_vec(), b"standalone".to_vec()),
-            (b"role".to_vec(), b"master".to_vec()),
+            (b"mode".to_vec(), mode.to_vec()),
+            (b"role".to_vec(), role.to_vec()),
             (b"modules".to_vec(), b"".to_vec()),
         ];
         resp_map(&pairs)
@@ -107,9 +108,9 @@ pub(super) async fn cmd_hello(
             b"id".to_vec(),
             id_str.into_bytes(),
             b"mode".to_vec(),
-            b"standalone".to_vec(),
+            mode.to_vec(),
             b"role".to_vec(),
-            b"master".to_vec(),
+            role.to_vec(),
             b"modules".to_vec(),
             b"".to_vec(),
         ];
@@ -474,6 +475,11 @@ pub(super) async fn cmd_replicaof(
     }
     if args.len() != 3 {
         return wrong_args(&args[0]);
+    }
+    if store.cluster().is_enabled() {
+        return resp_err(
+            "REPLICAOF is not supported in legacy cluster mode; configure KVNS_RAFT_CONFIG for replicated clusters",
+        );
     }
     if args[1].eq_ignore_ascii_case(b"NO") && args[2].eq_ignore_ascii_case(b"ONE") {
         store.replication().promote_to_master();

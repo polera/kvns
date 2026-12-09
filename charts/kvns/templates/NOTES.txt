@@ -1,4 +1,4 @@
-kvns has been deployed in {{ .Values.mode }} mode.
+kvns has been deployed in {{ if .Values.raft.enabled }}Raft cluster{{ else }}{{ .Values.mode }}{{ end }} mode.
 
 Service endpoint:
   {{ include "kvns.fullname" . }}.{{ .Release.Namespace }}.svc.{{ .Values.clusterDomain }}:{{ .Values.service.port }}
@@ -9,13 +9,15 @@ Metrics and probes:
 
 {{- if eq .Values.mode "cluster" }}
 
-Cluster nodes ({{ .Values.cluster.nodes }}):
+Cluster nodes ({{ include "kvns.replicas" . }}):
 {{- $full := include "kvns.fullname" . }}
 {{- $headless := include "kvns.headlessServiceName" . }}
-{{- range $i := until (int .Values.cluster.nodes) }}
+{{- range $i := until (int (include "kvns.replicas" $)) }}
   - {{ $full }}-{{ $i }}.{{ $headless }}.{{ $.Release.Namespace }}.svc.{{ $.Values.clusterDomain }}:{{ $.Values.config.port }}
 {{- end }}
+{{- if not .Values.raft.enabled }}
 
 To rebalance slots after scaling cluster.nodes:
   kubectl -n {{ .Release.Namespace }} exec {{ $full }}-0 -- kvns --rebalance --seed {{ $full }}-0.{{ $headless }}.{{ .Release.Namespace }}.svc.{{ .Values.clusterDomain }}:{{ .Values.config.port }}
+{{- end }}
 {{- end }}

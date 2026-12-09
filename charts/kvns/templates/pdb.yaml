@@ -1,4 +1,27 @@
-{{- if or .Values.pdb.enabled (and (eq .Values.mode "cluster") (gt (int .Values.cluster.nodes) 1)) }}
+{{- if .Values.raft.enabled }}
+{{- $full := include "kvns.fullname" . }}
+{{- range $shard := until (int .Values.raft.shards) }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ printf "%s-%d" $full $shard }}
+  labels:
+    {{- include "kvns.labels" $ | nindent 4 }}
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      {{- include "kvns.selectorLabels" $ | nindent 6 }}
+    matchExpressions:
+      - key: statefulset.kubernetes.io/pod-name
+        operator: In
+        values:
+          {{- range $replica := until 3 }}
+          - {{ printf "%s-%d" $full (add (mul $shard 3) $replica) | quote }}
+          {{- end }}
+{{- end }}
+{{- else if or .Values.pdb.enabled (and (eq .Values.mode "cluster") (gt (int .Values.cluster.nodes) 1)) }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
