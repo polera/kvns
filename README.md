@@ -5,7 +5,7 @@ kvns speaks [RESP](https://redis.io/docs/latest/develop/reference/protocol-spec/
 
 ## LLM Disclosure
 
-This project is an experiment and in part uses code generated with models from Anthropic.
+This project is an experiment and in large part uses code generated with models from Anthropic and Google.
 
 ## Features
 
