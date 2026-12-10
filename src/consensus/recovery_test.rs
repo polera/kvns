@@ -77,7 +77,7 @@ async fn start_voter(root: &Path, id: u64, listener: StdTcpListener) -> (Voter, 
     let listener = TcpListener::from_std(listener).unwrap();
     let (rpc_task, _) = network
         .for_shard(0)
-        .serve(listener, raft.clone(), None)
+        .serve(listener, raft.clone(), None, None)
         .unwrap();
     (Voter { raft, rpc_task }, log)
 }

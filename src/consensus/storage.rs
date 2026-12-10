@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
-use super::{Request, Response, TypeConfig};
+use super::{ExpireCondition, Request, Response, TypeConfig, now_ms};
 
 const META: &str = "meta-v1";
 const LOGS: &str = "logs-v1";
@@ -33,6 +33,7 @@ const PURGED: &[u8] = b"purged";
 const APPLIED: &[u8] = b"applied";
 const SNAPSHOT: &[u8] = b"snapshot";
 const KEY_PREFIX: u8 = 0;
+const EXPIRY_PREFIX: u8 = 1;
 const SNAPSHOT_VERSION: u8 = 1;
 const SNAPSHOT_CHUNK_SIZE: usize = 1024 * 1024;
 
@@ -547,26 +548,114 @@ impl ApplyBatch<'_> {
         Ok(())
     }
 
+    fn deadline(&self, key: &[u8]) -> io::Result<Option<u64>> {
+        self.get(&expiry_key(key))?
+            .map(|bytes| decode(&bytes))
+            .transpose()
+    }
+
+    fn live(&self, key: &[u8], now: u64) -> io::Result<Option<Slice>> {
+        if self.deadline(key)?.is_some_and(|deadline| deadline <= now) {
+            return Ok(None);
+        }
+        self.get(key)
+    }
+
+    fn set_deadline(&mut self, key: &[u8], deadline: Option<u64>) {
+        self.changes.insert(
+            expiry_key(key),
+            deadline.map(|ms| ms.to_le_bytes().to_vec().into()),
+        );
+    }
+
+    fn remove(&mut self, key: Vec<u8>) {
+        self.set_deadline(&key, None);
+        self.changes.insert(key, None);
+    }
+
+    fn delete(&mut self, key: Vec<u8>, now: u64) -> io::Result<i64> {
+        let present = self.live(&key, now)?.is_some();
+        self.remove(key);
+        Ok(i64::from(present))
+    }
+
     fn apply(&mut self, request: Request) -> io::Result<Response> {
         match request {
+            Request::Timed(now, request) => self.apply_at(*request, now),
+            request => self.apply_at(request, 0),
+        }
+    }
+
+    fn apply_at(&mut self, request: Request, now: u64) -> io::Result<Response> {
+        match request {
             Request::Get(key) => Ok(Response::Value(
-                self.get(&value_key(key)?)?.map(|value| value.to_vec()),
+                self.live(&value_key(key)?, now)?
+                    .map(|value| value.to_vec()),
             )),
             Request::Set(key, value) => {
-                self.set(value_key(key)?, value)?;
+                let key = value_key(key)?;
+                self.set_deadline(&key, None);
+                self.set(key, value)?;
                 Ok(Response::Ok)
             }
-            Request::Del(key) => {
+            Request::SetOptions(key, value, options) => {
                 let key = value_key(key)?;
-                let present = self.get(&key)?.is_some();
-                if present {
-                    self.changes.insert(key, None);
+                let previous = self.live(&key, now)?;
+                let reply = || Response::Value(previous.as_ref().map(|value| value.to_vec()));
+                if (options.nx && previous.is_some()) || (options.xx && previous.is_none()) {
+                    return Ok(if options.get {
+                        reply()
+                    } else {
+                        Response::Value(None)
+                    });
                 }
-                Ok(Response::Integer(i64::from(present)))
+                let deadline = if options.keep_ttl && previous.is_some() {
+                    self.deadline(&key)?
+                } else {
+                    options.deadline
+                };
+                if deadline.is_some_and(|deadline| deadline <= now) {
+                    self.remove(key);
+                } else {
+                    self.set_deadline(&key, deadline);
+                    self.set(key, value)?;
+                }
+                Ok(if options.get { reply() } else { Response::Ok })
             }
+            Request::Expire(key, deadline, condition) => {
+                let key = value_key(key)?;
+                if self.live(&key, now)?.is_none() {
+                    return Ok(Response::Integer(0));
+                }
+                let current = self.deadline(&key)?;
+                let matched = match condition {
+                    ExpireCondition::Always => true,
+                    ExpireCondition::Nx => current.is_none(),
+                    ExpireCondition::Xx => current.is_some(),
+                    ExpireCondition::Gt => current.is_some_and(|current| deadline > current),
+                    ExpireCondition::Lt => current.is_none_or(|current| deadline < current),
+                };
+                if matched {
+                    if deadline <= now {
+                        self.remove(key);
+                    } else {
+                        self.set_deadline(&key, Some(deadline));
+                    }
+                }
+                Ok(Response::Integer(i64::from(matched)))
+            }
+            Request::Del(key) => Ok(Response::Integer(self.delete(value_key(key)?, now)?)),
+            Request::DelMany(keys) => {
+                let mut count = 0;
+                for key in keys {
+                    count += self.delete(value_key(key)?, now)?;
+                }
+                Ok(Response::Integer(count))
+            }
+            Request::Timed(..) => Err(invalid_data("nested timed Raft request")),
             Request::IncrBy(key, delta) => {
                 let key = value_key(key)?;
-                let current = match self.get(&key)? {
+                let current = match self.live(&key, now)? {
                     Some(value) => std::str::from_utf8(&value)
                         .ok()
                         .and_then(|s| s.parse::<i64>().ok()),
@@ -574,6 +663,9 @@ impl ApplyBatch<'_> {
                 };
                 match current.and_then(|current| current.checked_add(delta)) {
                     Some(value) => {
+                        if self.deadline(&key)?.is_some_and(|deadline| deadline <= now) {
+                            self.set_deadline(&key, None);
+                        }
                         self.set(key, value.to_string().into_bytes())?;
                         Ok(Response::Integer(value))
                     }
@@ -582,8 +674,9 @@ impl ApplyBatch<'_> {
             }
             Request::Cas(key, expected, value) => {
                 let key = value_key(key)?;
-                let matched = self.get(&key)?.as_deref() == expected.as_deref();
+                let matched = self.live(&key, now)?.as_deref() == expected.as_deref();
                 if matched {
+                    self.set_deadline(&key, None);
                     self.set(key, value)?;
                 }
                 Ok(Response::Integer(i64::from(matched)))
@@ -592,16 +685,78 @@ impl ApplyBatch<'_> {
     }
 }
 
+fn expiry_key(key: &[u8]) -> Vec<u8> {
+    let mut expiry = key.to_vec();
+    expiry[0] = EXPIRY_PREFIX;
+    expiry
+}
+
+fn snapshot_deadline(
+    view: &fjall::Snapshot,
+    values: &Keyspace,
+    key: &[u8],
+) -> io::Result<Option<u64>> {
+    view.get(values, expiry_key(key))
+        .map_err(io::Error::other)?
+        .map(|bytes| decode(&bytes))
+        .transpose()
+}
+
 impl StateMachine {
+    pub(super) async fn scan(
+        &self,
+        prefix: Vec<u8>,
+        cursor: usize,
+        count: usize,
+        pattern: Option<Vec<u8>>,
+        strings: bool,
+    ) -> io::Result<(usize, Vec<Vec<u8>>)> {
+        let store = self.0.clone();
+        blocking(move || {
+            if !strings {
+                return Ok((0, Vec::new()));
+            }
+            let prefix = value_key(prefix)?;
+            let view = store.db.snapshot();
+            let now = now_ms();
+            let mut page = view.prefix(&store.values, &prefix).skip(cursor);
+            let mut keys = Vec::new();
+            for _ in 0..count {
+                let Some(item) = page.next() else {
+                    return Ok((0, keys));
+                };
+                let key = item.key().map_err(io::Error::other)?;
+                let display = &key[prefix.len()..];
+                if pattern
+                    .as_ref()
+                    .is_none_or(|p| crate::commands::glob_match(p, display))
+                    && snapshot_deadline(&view, &store.values, &key)?
+                        .is_none_or(|deadline| deadline > now)
+                {
+                    keys.push(display.to_vec());
+                }
+            }
+            let next = if page.next().is_some() {
+                cursor.saturating_add(count)
+            } else {
+                0
+            };
+            Ok((next, keys))
+        })
+        .await
+    }
+
     pub(super) async fn get(&self, key: Vec<u8>) -> io::Result<Option<Slice>> {
         let store = self.0.clone();
         blocking(move || {
             let key = value_key(key)?;
-            store
-                .db
-                .snapshot()
-                .get(&store.values, key)
-                .map_err(io::Error::other)
+            let view = store.db.snapshot();
+            if snapshot_deadline(&view, &store.values, &key)?
+                .is_some_and(|deadline| deadline <= now_ms())
+            {
+                return Ok(None);
+            }
+            view.get(&store.values, key).map_err(io::Error::other)
         })
         .await
     }
@@ -861,7 +1016,8 @@ impl Store {
         let mut previous = None::<Vec<u8>>;
         while input.position() < bytes.len() as u64 {
             let (key, value): (Vec<u8>, Vec<u8>) = decode_next(&mut input)?;
-            if key.first() != Some(&KEY_PREFIX)
+            if !matches!(key.first(), Some(&KEY_PREFIX | &EXPIRY_PREFIX))
+                || (key[0] == EXPIRY_PREFIX && value.len() != size_of::<u64>())
                 || u16::try_from(key.len()).is_err()
                 || previous.as_ref().is_some_and(|last| last >= &key)
             {
@@ -1029,6 +1185,94 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(recovered, vec![Response::Value(Some(large))]);
+    }
+
+    #[tokio::test]
+    async fn expiry_is_deterministic_and_survives_snapshot() {
+        let source_dir = TestDirectory::new();
+        let target_dir = TestDirectory::new();
+        let (_, mut source) = open(&source_dir.0, b"config").unwrap();
+        let timed = |now, request| Request::Timed(now, Box::new(request));
+        let options = super::super::SetOptions {
+            deadline: Some(2000),
+            ..Default::default()
+        };
+        let replies = source
+            .apply([
+                entry(
+                    1,
+                    timed(
+                        1000,
+                        Request::SetOptions(b"key".to_vec(), b"old".to_vec(), options),
+                    ),
+                ),
+                entry(
+                    2,
+                    timed(
+                        1500,
+                        Request::Expire(b"key".to_vec(), 3000, ExpireCondition::Nx),
+                    ),
+                ),
+                entry(
+                    3,
+                    timed(
+                        1500,
+                        Request::Expire(b"key".to_vec(), 2500, ExpireCondition::Gt),
+                    ),
+                ),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(
+            replies,
+            vec![Response::Ok, Response::Integer(0), Response::Integer(1)]
+        );
+        let snapshot = source
+            .get_snapshot_builder()
+            .await
+            .build_snapshot()
+            .await
+            .unwrap();
+        let (_, mut target) = open(&target_dir.0, b"config").unwrap();
+        target
+            .install_snapshot(&snapshot.meta, snapshot.snapshot)
+            .await
+            .unwrap();
+        let requests = [
+            entry(4, timed(2499, Request::Get(b"key".to_vec()))),
+            entry(5, timed(2500, Request::Get(b"key".to_vec()))),
+            entry(
+                6,
+                timed(
+                    2500,
+                    Request::SetOptions(
+                        b"key".to_vec(),
+                        b"new".to_vec(),
+                        super::super::SetOptions {
+                            nx: true,
+                            ..Default::default()
+                        },
+                    ),
+                ),
+            ),
+            entry(7, timed(3000, Request::Get(b"key".to_vec()))),
+            entry(
+                8,
+                timed(
+                    3000,
+                    Request::DelMany(vec![b"key".to_vec(), b"key".to_vec()]),
+                ),
+            ),
+        ];
+        let expected = vec![
+            Response::Value(Some(b"old".to_vec())),
+            Response::Value(None),
+            Response::Ok,
+            Response::Value(Some(b"new".to_vec())),
+            Response::Integer(1),
+        ];
+        assert_eq!(source.apply(requests.clone()).await.unwrap(), expected);
+        assert_eq!(target.apply(requests).await.unwrap(), expected);
     }
 
     #[tokio::test]

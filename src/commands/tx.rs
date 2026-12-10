@@ -33,15 +33,17 @@ pub(super) fn validate_queue_command(
         b"DBSIZE" => args.len() == 1,
         b"SELECT" | b"GET" | b"STRLEN" | b"INCR" | b"DECR" | b"LLEN" | b"HGETALL" | b"HKEYS"
         | b"HVALS" | b"HLEN" | b"SMEMBERS" | b"SCARD" | b"TYPE" | b"TTL" | b"PTTL" | b"PERSIST"
-        | b"EXPIRETIME" | b"PEXPIRETIME" | b"KEYS" | b"GETDEL" => args.len() == 2,
+        | b"EXPIRETIME" | b"PEXPIRETIME" | b"KEYS" | b"GETDEL" | b"PQ.GET" | b"PQ.SCHEMA"
+        | b"PQ.META" => args.len() == 2,
         b"SETNX" | b"GETSET" | b"APPEND" | b"INCRBY" | b"DECRBY" | b"INCRBYFLOAT" | b"LINDEX"
         | b"HGET" | b"HEXISTS" | b"SISMEMBER" | b"ZSCORE" | b"RENAME" | b"RENAMENX"
-        | b"PUBLISH" => args.len() == 3,
+        | b"PUBLISH" | b"PQ.APPEND" => args.len() == 3,
         b"SETRANGE" | b"GETRANGE" | b"SUBSTR" | b"LRANGE" | b"LSET" | b"LREM" | b"LTRIM"
         | b"HINCRBY" | b"HINCRBYFLOAT" | b"SMOVE" | b"ZCOUNT" | b"ZINCRBY" | b"ZLEXCOUNT"
         | b"ZREMRANGEBYRANK" | b"ZREMRANGEBYSCORE" | b"ZREMRANGEBYLEX" => args.len() == 4,
         b"LINSERT" | b"LMOVE" => args.len() == 5,
-        b"SET" => args.len() >= 3,
+        b"SET" | b"PQ.SET" => args.len() >= 3,
+        b"PQ.SELECT" => args.len() >= 2,
         b"LPOP" | b"RPOP" | b"SPOP" | b"SRANDMEMBER" | b"ZPOPMIN" | b"ZPOPMAX" => {
             args.len() == 2 || args.len() == 3
         }

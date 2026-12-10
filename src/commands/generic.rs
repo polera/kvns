@@ -985,6 +985,7 @@ pub(super) async fn cmd_object(args: &[Vec<u8>], store: &Store) -> std::borrow::
                             Value::Set(_) => "listpack",
                             Value::ZSet(_) => "listpack",
                             Value::Stream(_) => "stream",
+                            Value::Parquet(_) => "parquet",
                         };
                         (resp_bulk(enc.as_bytes()), false)
                     }

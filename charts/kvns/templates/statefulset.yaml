@@ -138,6 +138,10 @@ spec:
               value: "/etc/kvns/raft/config.json"
             - name: KVNS_RAFT_LISTEN
               value: "0.0.0.0:7480"
+            {{- if .Values.raft.forward }}
+            - name: KVNS_RAFT_FORWARD
+              value: "true"
+            {{- end }}
             - name: KVNS_RAFT_TOKEN
               valueFrom:
                 secretKeyRef:

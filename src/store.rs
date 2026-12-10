@@ -114,6 +114,7 @@ pub enum Value {
     /// Dual-structure: sorted vec + member→score index.
     ZSet(ZSetData),
     Stream(StreamData),
+    Parquet(Vec<u8>),
 }
 
 impl Value {
@@ -142,6 +143,7 @@ impl Value {
                         .sum::<usize>()
                 })
                 .sum(),
+            Value::Parquet(b) => b.len(),
         }
     }
 
@@ -215,6 +217,13 @@ impl Value {
         }
     }
 
+    pub(crate) fn as_parquet(&self) -> Option<&[u8]> {
+        match self {
+            Value::Parquet(b) => Some(b),
+            _ => None,
+        }
+    }
+
     pub(crate) fn type_name(&self) -> &'static str {
         match self {
             Value::String(_) => "string",
@@ -223,6 +232,7 @@ impl Value {
             Value::Set(_) => "set",
             Value::ZSet(_) => "zset",
             Value::Stream(_) => "stream",
+            Value::Parquet(_) => "parquet",
         }
     }
 }

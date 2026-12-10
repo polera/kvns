@@ -52,6 +52,7 @@ Command names are case-insensitive.
 | HyperLogLog | `PFADD`, `PFCOUNT`, `PFMERGE` |
 | Geo | `GEOADD`, `GEOPOS`, `GEODIST`, `GEOSEARCH` |
 | Stream | `XADD`, `XLEN`, `XRANGE`, `XREVRANGE`, `XDEL`, `XTRIM`, `XREAD` (with `BLOCK`), `XGROUP`, `XREADGROUP`, `XACK`, `XPENDING` |
+| Parquet | `PQ.SET` (`EX`/`PX`/`EXAT`/`PXAT`/`NX`/`XX`/`KEEPTTL`), `PQ.GET`, `PQ.SCHEMA`, `PQ.META`, `PQ.SELECT` (`COLUMNS`, `OFFSET`, `LIMIT`, `FORMAT RESP\|PARQUET`), `PQ.APPEND` |
 | List | `LPUSH`, `RPUSH`, `LPUSHX`, `RPUSHX`, `LPOP`, `RPOP`, `BLPOP`, `BRPOP`, `LLEN`, `LRANGE`, `LINDEX`, `LSET`, `LREM`, `LTRIM`, `LINSERT`, `LPOS`, `LMOVE` |
 | Hash | `HSET`, `HMSET`, `HGET`, `HDEL`, `HEXISTS`, `HGETALL`, `HKEYS`, `HVALS`, `HLEN`, `HMGET`, `HINCRBY`, `HINCRBYFLOAT`, `HRANDFIELD` |
 | Set | `SADD`, `SREM`, `SMEMBERS`, `SCARD`, `SISMEMBER`, `SMISMEMBER`, `SUNION`, `SINTER`, `SDIFF`, `SUNIONSTORE`, `SINTERSTORE`, `SDIFFSTORE`, `SMOVE`, `SPOP`, `SRANDMEMBER` |
@@ -204,6 +205,7 @@ All settings are read from environment variables at startup.
 | `KVNS_RAFT_NODE_ID` | | Positive numeric voter ID in the layout |
 | `KVNS_RAFT_LISTEN` | | Private address for incoming Raft RPCs, such as `0.0.0.0:7480` |
 | `KVNS_RAFT_TOKEN` | | Shared Raft peer secret with at least 32 non-space ASCII characters |
+| `KVNS_RAFT_FORWARD` | `false` | Forward Raft data commands from followers or other shards to the shard leader over the Raft RPC channel instead of returning `-MOVED` |
 | `KVNS_RAFT_TLS_CA` | | PEM CA bundle for verifying HTTPS Raft peers |
 | `KVNS_RAFT_TLS_CERT` | | PEM server certificate for the Raft RPC listener |
 | `KVNS_RAFT_TLS_KEY` | | PEM private key for the Raft RPC listener |
@@ -454,7 +456,7 @@ For your own topology, start from `raft.local.json`. Give each shard a contiguou
 
 Keep each voter's disk across restarts. Do not start a voter with a blank or rolled-back disk under an existing node ID. If a disk cannot be recovered, copy data from the surviving quorum into a fresh cluster. Static membership also means endpoint, slot, and membership changes require a new cluster. Move existing data explicitly when upgrading from the legacy controller and replica topologies.
 
-The Raft data commands are `GET`, `SET` without options, single-key `DEL`, `INCR`, `INCRBY`, and `CAS key [expected] value`. `CAS` returns `1` if it replaces the expected value (or creates an absent key when `expected` is omitted), otherwise `0`. Reads use quorum-confirmed read indexes and applied state without appending log entries. The regular memory limits, namespace quotas, and eviction policies do not apply to the Raft state machine. Snapshots are buffered in memory without a size cap and installation can require multiple times the shard's data size, so size each voter for its shard's snapshots as well as its workload. Use primary-only cluster mode for online slot migration and the broader Redis command set.
+The Raft data commands are `GET`, `SET` (including `EX`, `PX`, `EXAT`, `PXAT`, `NX`, `XX`, `GET`, and `KEEPTTL`), `EXPIRE` (including `NX`, `XX`, `GT`, and `LT`), `SCAN`, `DEL` (single-key or multi-key within the same shard), `INCR`, `INCRBY`, and `CAS key [expected] value`. `CAS` returns `1` if it replaces the expected value (or creates an absent key when `expected` is omitted), otherwise `0`. Set `KVNS_RAFT_FORWARD=true` (or `raft.forward=true` in Helm) to forward commands arriving at followers or non-owning shards to the shard leader instead of returning `-MOVED`, enabling non-cluster clients behind a single Kubernetes Service. Reads use quorum-confirmed read indexes and applied state without appending log entries. The regular memory limits, namespace quotas, and eviction policies do not apply to the Raft state machine. Snapshots are buffered in memory without a size cap and installation can require multiple times the shard's data size, so size each voter for its shard's snapshots as well as its workload. Use primary-only cluster mode for online slot migration and the broader Redis command set.
 
 ## Quick smoke test
 

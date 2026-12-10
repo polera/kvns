@@ -8,6 +8,7 @@ mod hash;
 mod hll;
 mod list;
 mod lua_script;
+mod parquet;
 mod pubsub;
 mod server;
 mod set;
@@ -51,6 +52,7 @@ use list::{
     cmd_rpushx,
 };
 use lua_script::{cmd_eval, cmd_evalsha, cmd_script};
+use parquet::{cmd_pq_append, cmd_pq_get, cmd_pq_meta, cmd_pq_schema, cmd_pq_select, cmd_pq_set};
 use pubsub::{cmd_psubscribe, cmd_publish, cmd_punsubscribe, cmd_subscribe, cmd_unsubscribe};
 use server::{
     cmd_bgsave, cmd_client, cmd_command, cmd_config, cmd_dbsize, cmd_debug, cmd_flushall,
@@ -389,7 +391,8 @@ fn rewrite_pinned_args(cmd: &[u8], args: &[Vec<u8>], pinned_ns: &str) -> Vec<Vec
         | b"TYPE" | b"TTL" | b"PTTL" | b"EXPIRE" | b"EXPIREAT" | b"PEXPIRE" | b"PEXPIREAT"
         | b"PERSIST" | b"EXPIRETIME" | b"PEXPIRETIME" | b"SETBIT" | b"GETBIT" | b"BITCOUNT"
         | b"PFADD" | b"GEOADD" | b"GEOPOS" | b"GEODIST" | b"GEOSEARCH" | b"XADD" | b"XLEN"
-        | b"XRANGE" | b"XREVRANGE" | b"XDEL" | b"XTRIM" | b"XACK" | b"XPENDING" => {
+        | b"XRANGE" | b"XREVRANGE" | b"XDEL" | b"XTRIM" | b"XACK" | b"XPENDING" | b"PQ.SET"
+        | b"PQ.GET" | b"PQ.SCHEMA" | b"PQ.META" | b"PQ.SELECT" | b"PQ.APPEND" => {
             out[1] = prefix_key(pinned_ns, &out[1]);
         }
         b"XGROUP" if out.len() >= 3 => {
@@ -462,7 +465,8 @@ fn extract_command_keys<'a>(cmd: &[u8], args: &'a [Vec<u8>]) -> Vec<&'a [u8]> {
         | b"TYPE" | b"TTL" | b"PTTL" | b"EXPIRE" | b"EXPIREAT" | b"PEXPIRE" | b"PEXPIREAT"
         | b"PERSIST" | b"EXPIRETIME" | b"PEXPIRETIME" | b"SETBIT" | b"GETBIT" | b"BITCOUNT"
         | b"PFADD" | b"GEOADD" | b"GEOPOS" | b"GEODIST" | b"GEOSEARCH" | b"XADD" | b"XLEN"
-        | b"XRANGE" | b"XREVRANGE" | b"XDEL" | b"XTRIM" | b"XACK" | b"XPENDING" => {
+        | b"XRANGE" | b"XREVRANGE" | b"XDEL" | b"XTRIM" | b"XACK" | b"XPENDING" | b"PQ.SET"
+        | b"PQ.GET" | b"PQ.SCHEMA" | b"PQ.META" | b"PQ.SELECT" | b"PQ.APPEND" => {
             vec![args[1].as_slice()]
         }
         b"XGROUP" | b"OBJECT" if args.len() >= 3 => vec![args[2].as_slice()],
@@ -562,6 +566,10 @@ fn is_write_command(cmd: &[u8]) -> bool {
             | b"XREVRANGE"
             | b"XREAD"
             | b"XPENDING"
+            | b"PQ.GET"
+            | b"PQ.SCHEMA"
+            | b"PQ.META"
+            | b"PQ.SELECT"
             | b"WATCH"
     )
 }
@@ -609,7 +617,8 @@ async fn promote_command_keys(cmd: &[u8], args: &[Vec<u8>], store: &Store) {
         | b"ZREMRANGEBYLEX" | b"ZPOPMIN" | b"ZPOPMAX" | b"ZRANDMEMBER" | b"EXPIRE"
         | b"EXPIREAT" | b"PEXPIRE" | b"PEXPIREAT" | b"PERSIST" | b"SETBIT" | b"GETBIT"
         | b"BITCOUNT" | b"PFADD" | b"GEOADD" | b"GEOPOS" | b"GEODIST" | b"GEOSEARCH" | b"XADD"
-        | b"XLEN" | b"XRANGE" | b"XREVRANGE" | b"XDEL" | b"XTRIM" | b"XACK" | b"XPENDING" => {
+        | b"XLEN" | b"XRANGE" | b"XREVRANGE" | b"XDEL" | b"XTRIM" | b"XACK" | b"XPENDING"
+        | b"PQ.SET" | b"PQ.GET" | b"PQ.SCHEMA" | b"PQ.META" | b"PQ.SELECT" | b"PQ.APPEND" => {
             let (ns, key) = parse_ns_key(&args[1]);
             store.promote_if_cold(&ns, &key).await;
         }
@@ -841,6 +850,12 @@ fn canonical_command_name(cmd: &[u8]) -> &'static str {
         b"READWRITE" => "readwrite",
         b"KVNS.MIGRATE_STATE" => "kvns_migrate_state",
         b"KVNS.IMPORT_BATCH" => "kvns_import_batch",
+        b"PQ.SET" => "pq_set",
+        b"PQ.GET" => "pq_get",
+        b"PQ.SCHEMA" => "pq_schema",
+        b"PQ.META" => "pq_meta",
+        b"PQ.SELECT" => "pq_select",
+        b"PQ.APPEND" => "pq_append",
         _ => "unknown",
     }
 }
@@ -1275,6 +1290,13 @@ async fn dispatch_inner(
         b"EVAL" => Box::pin(cmd_eval(args, store, conn, hub, in_tx)).await,
         b"EVALSHA" => Box::pin(cmd_evalsha(args, store, conn, hub, in_tx)).await,
         b"SCRIPT" => cmd_script(args, store).await,
+
+        b"PQ.SET" => cmd_pq_set(args, store).await,
+        b"PQ.GET" => cmd_pq_get(args, store).await,
+        b"PQ.SCHEMA" => cmd_pq_schema(args, store).await,
+        b"PQ.META" => cmd_pq_meta(args, store).await,
+        b"PQ.SELECT" => cmd_pq_select(args, store).await,
+        b"PQ.APPEND" => cmd_pq_append(args, store).await,
 
         _ => {
             let truncated = &args[0][..args[0].len().min(64)];

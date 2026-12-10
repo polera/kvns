@@ -31,12 +31,13 @@ use tokio::{
     time::{Instant, MissedTickBehavior, interval, timeout, timeout_at},
 };
 
-use super::{Raft, TypeConfig};
+use super::{ForwardCommand, LocalNode, Raft, TypeConfig};
 
 const VOTE: &str = "/_kvns/raft/v1/vote";
 const APPEND: &str = "/_kvns/raft/v1/append";
 const SNAPSHOT: &str = "/_kvns/raft/v1/snapshot";
 const LEADER: &str = "/_kvns/raft/v1/leader";
+const FORWARD: &str = "/_kvns/raft/v1/forward";
 const GROUP: HeaderName = HeaderName::from_static("x-kvns-raft-group");
 const SHARD: HeaderName = HeaderName::from_static("x-kvns-raft-shard");
 const TARGET: HeaderName = HeaderName::from_static("x-kvns-raft-target");
@@ -48,7 +49,9 @@ const MAX_GROUP_BYTES: usize = 256;
 const MAX_VOTE_BYTES: usize = 1024;
 const MAX_APPEND_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SNAPSHOT_RPC_BYTES: usize = 8 * 1024 * 1024;
+const MAX_FORWARD_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+const MAX_FORWARD_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_IN_FLIGHT: usize = 16;
 const MAX_IN_FLIGHT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_RPC_TIME: Duration = Duration::from_secs(5);
@@ -174,10 +177,46 @@ impl Network {
         serde_json::from_slice::<Option<u64>>(&body).ok().flatten()
     }
 
+    pub(super) async fn forward(
+        &self,
+        addr: &str,
+        id: u64,
+        command: &ForwardCommand,
+    ) -> Option<Vec<u8>> {
+        let mut url = peer_url(addr)?;
+        url.set_path(FORWARD);
+        let body = codec(MAX_FORWARD_BYTES).serialize(command).ok()?;
+        let target = HeaderValue::from(id);
+        let response = self
+            .client
+            .post(url)
+            .header(header::AUTHORIZATION, self.identity.authorization.clone())
+            .header(header::CONTENT_TYPE, BINARY)
+            .header(GROUP, self.identity.group.clone())
+            .header(SHARD, self.shard.clone())
+            .header(TARGET, target.clone())
+            .timeout(MAX_RPC_TIME)
+            .body(body)
+            .send()
+            .await
+            .ok()?;
+        if response.status() != StatusCode::OK
+            || single_header(response.headers(), &GROUP) != Some(&self.identity.group)
+            || single_header(response.headers(), &SHARD) != Some(&self.shard)
+            || single_header(response.headers(), &TARGET) != Some(&target)
+        {
+            return None;
+        }
+        binary_response_bytes(response, MAX_FORWARD_RESPONSE_BYTES)
+            .await
+            .ok()
+    }
+
     pub(super) fn serve(
         self,
         listener: TcpListener,
         raft: Raft,
+        node: Option<Arc<LocalNode>>,
         tls: Option<axum_server::tls_rustls::RustlsConfig>,
     ) -> io::Result<(JoinHandle<()>, LeaderStatus)> {
         let metrics = raft.metrics();
@@ -190,6 +229,7 @@ impl Network {
             shard: self.shard,
             target,
             raft,
+            node,
             leader_status: leader_status.clone(),
             in_flight: Semaphore::new(MAX_IN_FLIGHT),
             in_flight_bytes: Semaphore::new(MAX_IN_FLIGHT_BYTES),
@@ -199,6 +239,7 @@ impl Network {
             .route(APPEND, post(append))
             .route(SNAPSHOT, post(snapshot))
             .route(LEADER, get(leader))
+            .route(FORWARD, post(forward))
             .with_state(server);
         let listener = listener.into_std()?;
         let handle = axum_server::Handle::new();
@@ -338,6 +379,7 @@ struct Server {
     shard: HeaderValue,
     target: HeaderValue,
     raft: Raft,
+    node: Option<Arc<LocalNode>>,
     leader_status: LeaderStatus,
     in_flight: Semaphore,
     in_flight_bytes: Semaphore,
@@ -362,6 +404,19 @@ impl Server {
         let mut response = body.into_response();
         let headers = response.headers_mut();
         headers.insert(header::CONTENT_TYPE, JSON);
+        headers.insert(GROUP, self.identity.group.clone());
+        headers.insert(SHARD, self.shard.clone());
+        headers.insert(TARGET, self.target.clone());
+        Ok(response)
+    }
+
+    fn reply_binary(&self, body: Vec<u8>) -> Result<Response, StatusCode> {
+        if body.len() > MAX_FORWARD_RESPONSE_BYTES {
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        let mut response = body.into_response();
+        let headers = response.headers_mut();
+        headers.insert(header::CONTENT_TYPE, BINARY);
         headers.insert(GROUP, self.identity.group.clone());
         headers.insert(SHARD, self.shard.clone());
         headers.insert(TARGET, self.target.clone());
@@ -451,6 +506,51 @@ async fn leader(
 ) -> Result<Response, StatusCode> {
     server.authenticate(request.headers())?;
     server.reply(&server.leader_status.confirmed_leader())
+}
+
+async fn forward(
+    State(server): State<Arc<Server>>,
+    request: Request,
+) -> Result<Response, StatusCode> {
+    let headers = request.headers();
+    server.authenticate(headers)?;
+    if single_header(headers, &header::CONTENT_TYPE) != Some(&BINARY) {
+        return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+    let size = single_header(headers, &header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok()?.parse::<usize>().ok())
+        .ok_or(StatusCode::LENGTH_REQUIRED)?;
+    if size > MAX_FORWARD_BYTES {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    let _permit = server
+        .in_flight
+        .try_acquire()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let _byte_permit = server
+        .in_flight_bytes
+        .try_acquire_many(size as u32)
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    timeout(MAX_RPC_TIME, async {
+        let body = to_bytes(request.into_body(), size)
+            .await
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
+        if body.len() != size {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let command: ForwardCommand =
+            decode(&body, MAX_FORWARD_BYTES).map_err(|_| StatusCode::BAD_REQUEST)?;
+        drop(body);
+        let Some(node) = server.node.as_deref() else {
+            return Err(StatusCode::NOT_FOUND);
+        };
+        let reply = node
+            .execute_forwarded(&command.cmd, &command.args, command.namespace.as_deref())
+            .await;
+        server.reply_binary(reply.into_owned())
+    })
+    .await
+    .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
 }
 
 pub(super) struct Peer {
@@ -628,6 +728,33 @@ async fn response_bytes(mut response: reqwest::Response) -> Result<Vec<u8>, Resp
         return Err(ResponseError::Invalid);
     };
     if single_header(response.headers(), &header::CONTENT_TYPE) != Some(&JSON) {
+        return Err(ResponseError::Invalid);
+    }
+    let size = size as usize;
+    let mut body = Vec::with_capacity(size);
+    while let Some(chunk) = response.chunk().await.map_err(ResponseError::Transport)? {
+        if chunk.len() > size - body.len() {
+            return Err(ResponseError::Invalid);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    if size != body.len() {
+        return Err(ResponseError::Invalid);
+    }
+    Ok(body)
+}
+
+async fn binary_response_bytes(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, ResponseError> {
+    let Some(size) = response
+        .content_length()
+        .filter(|&size| size <= limit as u64)
+    else {
+        return Err(ResponseError::Invalid);
+    };
+    if single_header(response.headers(), &header::CONTENT_TYPE) != Some(&BINARY) {
         return Err(ResponseError::Invalid);
     }
     let size = size as usize;

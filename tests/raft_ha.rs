@@ -18,6 +18,7 @@ struct Node {
     resp: u16,
     rpc: u16,
     metrics: u16,
+    forward: bool,
     child: Option<Child>,
 }
 
@@ -157,28 +158,29 @@ impl Node {
             .open(root.join(format!("node-{}.log", self.id)))
             .unwrap();
         let errors = log.try_clone().unwrap();
-        self.child = Some(
-            Command::new(env!("CARGO_BIN_EXE_kvns"))
-                .env_clear()
-                .env("KVNS_HOST", "127.0.0.1")
-                .env("KVNS_PORT", self.resp.to_string())
-                .env("KVNS_METRICS_HOST", "127.0.0.1")
-                .env("KVNS_METRICS_PORT", self.metrics.to_string())
-                .env("KVNS_DATA_DIR", root.join(self.id.to_string()))
-                .env("KVNS_CLUSTER_ENABLED", "true")
-                .env("KVNS_RAFT_CONFIG", root.join("layout.json"))
-                .env("KVNS_RAFT_NODE_ID", self.id.to_string())
-                .env("KVNS_RAFT_LISTEN", format!("127.0.0.1:{}", self.rpc))
-                .env(
-                    "KVNS_RAFT_TOKEN",
-                    "integration-test-secret-12345678901234567890",
-                )
-                .env("KVNS_LOG", "warn")
-                .stdout(Stdio::from(log))
-                .stderr(Stdio::from(errors))
-                .spawn()
-                .expect("spawn Raft voter"),
-        );
+        let mut command = Command::new(env!("CARGO_BIN_EXE_kvns"));
+        command
+            .env_clear()
+            .env("KVNS_HOST", "127.0.0.1")
+            .env("KVNS_PORT", self.resp.to_string())
+            .env("KVNS_METRICS_HOST", "127.0.0.1")
+            .env("KVNS_METRICS_PORT", self.metrics.to_string())
+            .env("KVNS_DATA_DIR", root.join(self.id.to_string()))
+            .env("KVNS_CLUSTER_ENABLED", "true")
+            .env("KVNS_RAFT_CONFIG", root.join("layout.json"))
+            .env("KVNS_RAFT_NODE_ID", self.id.to_string())
+            .env("KVNS_RAFT_LISTEN", format!("127.0.0.1:{}", self.rpc))
+            .env(
+                "KVNS_RAFT_TOKEN",
+                "integration-test-secret-12345678901234567890",
+            )
+            .env("KVNS_LOG", "warn")
+            .stdout(Stdio::from(log))
+            .stderr(Stdio::from(errors));
+        if self.forward {
+            command.env("KVNS_RAFT_FORWARD", "true");
+        }
+        self.child = Some(command.spawn().expect("spawn Raft voter"));
     }
 
     fn stop(&mut self) {
@@ -233,10 +235,18 @@ impl Node {
 
 impl Cluster {
     fn start() -> Self {
-        Self::start_with_proxies(false)
+        Self::start_with_options(false, false)
+    }
+
+    fn start_forwarding() -> Self {
+        Self::start_with_options(false, true)
     }
 
     fn start_with_proxies(use_proxies: bool) -> Self {
+        Self::start_with_options(use_proxies, false)
+    }
+
+    fn start_with_options(use_proxies: bool, forward: bool) -> Self {
         let suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -257,6 +267,7 @@ impl Cluster {
                 resp: free.next().unwrap(),
                 rpc: free.next().unwrap(),
                 metrics: free.next().unwrap(),
+                forward,
                 child: None,
             })
             .collect();
@@ -373,6 +384,84 @@ fn linearizable_reads_do_not_grow_the_raft_log() {
         (index > applied).then_some(index)
     });
     assert_eq!(written, applied + 1);
+}
+
+#[test]
+fn expiry_scan_and_multikey_delete_survive_failover() {
+    let mut cluster = Cluster::start();
+    let old = cluster.leader();
+    let leader = &cluster.nodes[old];
+    assert_eq!(
+        leader.command(&["SET", "alpha", "one", "EX", "30"]),
+        "+OK\r\n"
+    );
+    assert_eq!(
+        leader.command(&["SET", "alpha", "ignored", "NX"]),
+        "$-1\r\n"
+    );
+    assert_eq!(leader.command(&["SET", "beta", "two"]), "+OK\r\n");
+    assert_eq!(leader.command(&["EXPIRE", "beta", "30", "NX"]), ":1\r\n");
+    assert_eq!(leader.command(&["EXPIRE", "beta", "60", "NX"]), ":0\r\n");
+    assert_eq!(
+        leader.command(&["SET", "ephemeral", "short", "PX", "100"]),
+        "+OK\r\n"
+    );
+    cluster.nodes[old].stop();
+    let elected = cluster.leader_excluding(Some(old));
+    let leader = &cluster.nodes[elected];
+    assert_eq!(leader.command(&["GET", "alpha"]), "$3\r\none\r\n");
+    wait_for(|| (leader.command(&["GET", "ephemeral"]) == "$-1\r\n").then_some(()));
+    let scan = leader.command(&["SCAN", "0", "MATCH", "*", "COUNT", "100"]);
+    assert!(scan.contains("alpha\r\n"), "{scan:?}");
+    assert!(scan.contains("beta\r\n"), "{scan:?}");
+    assert!(!scan.contains("ephemeral\r\n"), "{scan:?}");
+    assert_eq!(leader.command(&["DEL", "alpha", "alpha", "beta"]), ":2\r\n");
+    assert_eq!(leader.command(&["GET", "alpha"]), "$-1\r\n");
+    assert_eq!(leader.command(&["GET", "beta"]), "$-1\r\n");
+}
+
+#[test]
+fn follower_forwarding_handles_non_cluster_clients_across_failover() {
+    let mut cluster = Cluster::start_forwarding();
+    let old = cluster.leader();
+    let follower = (old + 1) % cluster.nodes.len();
+    assert_eq!(
+        cluster.nodes[follower].command(&["SET", "rate:a", "1", "EX", "60"]),
+        "+OK\r\n"
+    );
+    assert_eq!(
+        cluster.nodes[follower].command(&["SET", "rate:b", "2"]),
+        "+OK\r\n"
+    );
+    assert_eq!(
+        cluster.nodes[follower].command(&["EXPIRE", "rate:b", "60"]),
+        ":1\r\n"
+    );
+    assert_eq!(
+        cluster.nodes[follower].command(&["GET", "rate:a"]),
+        "$1\r\n1\r\n"
+    );
+    let scan = cluster.nodes[follower].command(&["SCAN", "0", "MATCH", "rate:*", "COUNT", "100"]);
+    assert!(scan.contains("rate:a\r\n"), "{scan:?}");
+    assert!(scan.contains("rate:b\r\n"), "{scan:?}");
+
+    cluster.nodes[old].stop();
+    let elected = cluster.leader_excluding(Some(old));
+    let remaining_follower = (0..cluster.nodes.len())
+        .find(|&idx| idx != old && idx != elected)
+        .unwrap();
+    wait_for(|| {
+        (cluster.nodes[remaining_follower].command(&["GET", "rate:a"]) == "$1\r\n1\r\n")
+            .then_some(())
+    });
+    assert_eq!(
+        cluster.nodes[remaining_follower].command(&["DEL", "rate:a", "rate:b"]),
+        ":2\r\n"
+    );
+    assert_eq!(
+        cluster.nodes[remaining_follower].command(&["GET", "rate:a"]),
+        "$-1\r\n"
+    );
 }
 
 #[test]
