@@ -3,7 +3,7 @@ name: kvns
 description: Namespaced Redis-compatible key-value store supporting standalone and sharded cluster modes
 type: application
 version: 0.3.0
-appVersion: "0.13.0"
+appVersion: "0.14.0"
 keywords:
   - kvns
   - redis
