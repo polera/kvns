@@ -34,6 +34,10 @@ app.kubernetes.io/name: {{ include "kvns.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
 
+{{- define "kvns.networkPolicy.clientLabel" -}}
+{{- printf "%s-client" (include "kvns.fullname" . | trunc 56 | trimSuffix "-") -}}
+{{- end }}
+
 {{- define "kvns.serviceAccountName" -}}
 {{- if .Values.serviceAccount.create }}
 {{- default (include "kvns.fullname" .) .Values.serviceAccount.name }}

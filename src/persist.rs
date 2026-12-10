@@ -71,6 +71,7 @@ enum PersistedValue {
     Set(Vec<Vec<u8>>),
     ZSet(Vec<PersistedZEntry>),
     Stream(PersistedStreamData),
+    Parquet(Vec<u8>),
 }
 
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -145,6 +146,7 @@ impl From<&Value> for PersistedValue {
                     })
                     .collect(),
             }),
+            Value::Parquet(b) => PersistedValue::Parquet(b.clone()),
         }
     }
 }
@@ -239,6 +241,7 @@ impl From<PersistedValue> for Value {
                     })
                     .collect(),
             }),
+            PersistedValue::Parquet(b) => Value::Parquet(b),
         }
     }
 }

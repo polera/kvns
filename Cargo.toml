@@ -1,6 +1,6 @@
 [package]
 name = "kvns"
-version = "0.13.0"
+version = "0.14.0"
 edition = "2024"
 
 [features]
@@ -29,7 +29,12 @@ axum = "0.8"
 axum-server = { version = "0.9.2", features = ["tls-rustls-ring"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 subtle = "2"
-serde_json = "1"
+serde_json = "1.0.157"
+bytes = "1"
+arrow-array = "60"
+arrow-cast = "60"
+arrow-schema = "60"
+parquet = { version = "60", default-features = false, features = ["arrow", "snap", "zstd", "lz4", "flate2-rust_backend", "brotli"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 tokio-uring = "0.5"

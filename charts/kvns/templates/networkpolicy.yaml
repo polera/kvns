@@ -1,0 +1,64 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- $policy := .Values.networkPolicy }}
+{{- if and $policy.ingressNSPodMatchLabels (not $policy.ingressNSMatchLabels) }}
+{{- fail "networkPolicy.ingressNSPodMatchLabels requires networkPolicy.ingressNSMatchLabels" }}
+{{- end }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "kvns.fullname" . }}
+  labels:
+    {{- mustMergeOverwrite (include "kvns.labels" . | fromYaml) ($policy.labels | default dict) | toYaml | nindent 4 }}
+  {{- with $policy.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "kvns.selectorLabels" . | nindent 6 }}
+      kvns.io/mode: {{ .Values.mode | quote }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - port: resp
+          protocol: TCP
+      {{- if not $policy.allowExternal }}
+      from:
+        - podSelector:
+            matchLabels:
+              {{ include "kvns.networkPolicy.clientLabel" . }}: "true"
+        - podSelector:
+            matchLabels:
+              {{- include "kvns.selectorLabels" . | nindent 14 }}
+        {{- with $policy.ingressNSMatchLabels }}
+        - namespaceSelector:
+            matchLabels:
+              {{- toYaml . | nindent 14 }}
+          {{- with $policy.ingressNSPodMatchLabels }}
+          podSelector:
+            matchLabels:
+              {{- toYaml . | nindent 14 }}
+          {{- end }}
+        {{- end }}
+      {{- end }}
+    {{- if $policy.allowExternal }}
+    - ports:
+        - port: metrics
+          protocol: TCP
+    {{- end }}
+    {{- if .Values.raft.enabled }}
+    - ports:
+        - port: raft
+          protocol: TCP
+      from:
+        - podSelector:
+            matchLabels:
+              {{- include "kvns.selectorLabels" . | nindent 14 }}
+              kvns.io/mode: cluster
+    {{- end }}
+    {{- with $policy.extraIngress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- end }}

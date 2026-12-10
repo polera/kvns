@@ -56,6 +56,7 @@ cluster:
 raft:
   enabled: false
   shards: 1
+  forward: false
   existingSecret: ""
   tokenKey: raft-token
   tls:
@@ -139,6 +140,15 @@ pdb:
   enabled: false
   minAvailable: ""
   maxUnavailable: 1
+
+networkPolicy:
+  enabled: false
+  allowExternal: true
+  ingressNSMatchLabels: {}
+  ingressNSPodMatchLabels: {}
+  extraIngress: []
+  labels: {}
+  annotations: {}
 
 metrics:
   serviceMonitor:
