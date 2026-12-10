@@ -10,3 +10,6 @@ AGENTS.md
 /jepsen/target
 /jepsen/.lein-failures
 /jepsen/.cpcache
+/site/public
+/site/resources
+/site/.hugo_build.lock

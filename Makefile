@@ -39,7 +39,7 @@ jepsen-down: ## Remove Jepsen containers, networks, and test volumes
 .PHONY: help build release check checks audit tools test lint fmt fmt-check clean run bench benchmark benchmark-podman \
 	podman-build podman-run podman-compose-up podman-compose-down podman-compose-logs \
 	cluster-up cluster-down cluster-logs raft-up raft-down helm-lint \
-	podman-login-ghcr podman-push-ghcr
+	podman-login-ghcr podman-push-ghcr site-dev site-build site-clean
 
 CARGO_ENV := (source "$$HOME/.cargo/env" || true) &&
 PODMAN ?= podman
@@ -179,3 +179,12 @@ podman-push-ghcr: ## Build and push multi-arch image to GHCR
 	@if [ "$(PUSH_LATEST)" = "true" ] && [ "$(TAG)" != "latest" ]; then \
 		$(PODMAN) manifest push --all "$(GHCR_IMAGE):$(TAG)" "docker://$(GHCR_IMAGE):latest"; \
 	fi
+
+site-dev: ## Start local Hugo marketing site server
+	$(MAKE) -C site dev
+
+site-build: ## Build marketing site into site/public
+	$(MAKE) -C site build
+
+site-clean: ## Clean generated marketing site artifacts
+	$(MAKE) -C site clean

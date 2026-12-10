@@ -1,0 +1,194 @@
+{{ define "main" }}
+<div class="page">
+  <header class="topbar">
+    <a class="brand" href="{{ .Site.BaseURL }}">kvns <span class="ver">v{{ .Site.Params.version }}</span></a>
+    <nav class="nav" aria-label="Primary">
+      <a href="#capabilities">Capabilities</a>
+      <a href="#example">Example</a>
+      <a href="#running">Running</a>
+      <a href="#configuration">Configuration</a>
+      <a href="{{ .Site.Params.repo }}">GitHub</a>
+    </nav>
+  </header>
+
+  <main>
+    <div class="intro">
+      <h1>Redis-compatible key-value store with native key namespacing.</h1>
+      <p>
+        kvns is written in Rust, speaks RESP2 and RESP3, and works with <code>redis-cli</code> and standard Redis
+        client libraries. Keys are scoped with <code>namespace/key</code> prefixes for per-tenant memory quotas,
+        eviction policies, authentication tokens, and Prometheus metrics.
+      </p>
+      <div class="links">
+        <a href="{{ .Site.Params.repo }}">Source on GitHub</a>
+        <a href="{{ .Site.Params.repo }}/releases">Releases</a>
+        <a href="{{ .Site.Params.repo }}/tree/main/charts/kvns">Helm chart</a>
+      </div>
+      <pre><code>podman run --rm --name kvns -p 6480:6480 -p 9090:9090 ghcr.io/polera/kvns:latest</code></pre>
+    </div>
+
+    <section id="capabilities">
+      <h2>Capabilities</h2>
+      <dl class="specs">
+        <div class="spec-row">
+          <dt>Key namespacing</dt>
+          <dd>
+            Keys use <code>namespace/localkey</code> syntax (unprefixed keys land in <code>default</code>).
+            Supports per-namespace memory limits (<code>KVNS_NS_MEMORY_LIMIT</code>), scoped eviction policies
+            (<code>lfu</code>, <code>mfu</code>, <code>ear</code>, <code>tier-lfu</code>, <code>tier-mfu</code>),
+            and namespace-pinned <code>AUTH</code> tokens.
+          </dd>
+        </div>
+        <div class="spec-row">
+          <dt>Command surface</dt>
+          <dd>
+            Strings, hashes, lists, sets, sorted sets, bitmaps, HyperLogLog, geo, streams with consumer groups,
+            pub/sub, transactions (<code>MULTI</code>/<code>EXEC</code>/<code>WATCH</code>), and TTL/expiry commands.
+          </dd>
+        </div>
+        <div class="spec-row">
+          <dt>Persistence &amp; tiering</dt>
+          <dd>
+            Incremental WAL and cold tiered storage backed by <code>fjall</code> are enabled by default, with
+            configurable sync durability (<code>buffer</code>, <code>sync_data</code>, <code>sync_all</code>) and
+            online checkpoints (<code>SAVE</code>, <code>BGSAVE</code>).
+          </dd>
+        </div>
+        <div class="spec-row">
+          <dt>Native Parquet</dt>
+          <dd>
+            Store, validate, append, inspect schema/metadata, and project columns from Apache Parquet payloads via
+            <code>PQ.SET</code>, <code>PQ.GET</code>, <code>PQ.SCHEMA</code>, <code>PQ.META</code>,
+            <code>PQ.SELECT</code>, and <code>PQ.APPEND</code>.
+          </dd>
+        </div>
+        <div class="spec-row">
+          <dt>Clustering &amp; Raft</dt>
+          <dd>
+            16,384 CRC16 hash slots with <code>-MOVED</code>/<code>-ASK</code> routing, online slot migration,
+            async primary-replica replication (<code>REPLICAOF</code>, <code>WAIT</code>), and
+            <code>openraft</code> consensus for shard HA.
+          </dd>
+        </div>
+        <div class="spec-row">
+          <dt>Lua 5.1 scripting</dt>
+          <dd>
+            Sandboxed <code>EVAL</code>, <code>EVALSHA</code>, and <code>SCRIPT</code> execution with
+            namespace-pinned token enforcement.
+          </dd>
+        </div>
+        <div class="spec-row">
+          <dt>Operations &amp; I/O</dt>
+          <dd>
+            Prometheus <code>/metrics</code> with per-namespace labels, Kubernetes <code>/healthz</code> and
+            <code>/readyz</code> probes, live-reloadable TLS, structured logs via <code>tracing</code>, and Linux
+            <code>io_uring</code> support.
+          </dd>
+        </div>
+      </dl>
+    </section>
+
+    <section id="example">
+      <h2>Example</h2>
+      <pre><code>$ redis-cli -p 6480
+127.0.0.1:6480&gt; HELLO 3
+127.0.0.1:6480&gt; SET tenantA/session "active" EX 3600
+OK
+127.0.0.1:6480&gt; SET tenantB/session "pending"
+OK
+127.0.0.1:6480&gt; SCAN 0 MATCH tenantA/* COUNT 50
+1) "0"
+2) 1) "tenantA/session"
+127.0.0.1:6480&gt; PQ.SELECT analytics/events COLUMNS id status LIMIT 5</code></pre>
+    </section>
+
+    <section id="running">
+      <h2>Running</h2>
+      <div class="run-list">
+        <div class="run-item">
+          <div class="run-label">From source</div>
+          <pre><code>cargo build --release
+./target/release/kvns</code></pre>
+        </div>
+        <div class="run-item">
+          <div class="run-label">Local cluster</div>
+          <pre><code>make cluster-up
+make raft-up</code></pre>
+        </div>
+        <div class="run-item">
+          <div class="run-label">Kubernetes</div>
+          <pre><code>helm install kvns charts/kvns \
+  --set mode=cluster,raft.enabled=true</code></pre>
+        </div>
+      </div>
+    </section>
+
+    <section id="configuration">
+      <h2>Configuration</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Variable</th>
+              <th>Default</th>
+              <th>Description</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>KVNS_PORT</code></td>
+              <td><code>6480</code></td>
+              <td>RESP listener port</td>
+            </tr>
+            <tr>
+              <td><code>KVNS_METRICS_PORT</code></td>
+              <td><code>9090</code></td>
+              <td>HTTP port for <code>/metrics</code>, <code>/healthz</code>, and <code>/readyz</code></td>
+            </tr>
+            <tr>
+              <td><code>KVNS_MEMORY_LIMIT</code></td>
+              <td><code>1073741824</code></td>
+              <td>Memory cap in bytes (clamped to 70% of host RAM)</td>
+            </tr>
+            <tr>
+              <td><code>KVNS_NS_MEMORY_LIMIT</code></td>
+              <td class="muted">unset</td>
+              <td>Per-namespace quotas, e.g. <code>tenantA:256Mi,tenantB:1Gi</code></td>
+            </tr>
+            <tr>
+              <td><code>KVNS_EVICTION_POLICY</code></td>
+              <td><code>none</code></td>
+              <td><code>none</code>, <code>lfu</code>, <code>mfu</code>, <code>ear</code>, <code>tier-lfu</code>, or <code>tier-mfu</code></td>
+            </tr>
+            <tr>
+              <td><code>KVNS_DATA_DIR</code></td>
+              <td><code>kvns-data</code></td>
+              <td>WAL and <code>fjall</code> cold storage directory (<code>none</code> disables)</td>
+            </tr>
+            <tr>
+              <td><code>KVNS_CLUSTER_ENABLED</code></td>
+              <td><code>false</code></td>
+              <td>Enable 16,384-slot Redis Cluster sharding</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="verification">
+      <h2>Verification</h2>
+      <p class="muted">
+        The repository includes Jepsen workloads for register linearizability, crash recovery
+        (<code>make jepsen-smoke</code>), online slot migration (<code>make jepsen-migration</code>), and Raft
+        leader partitions (<code>make jepsen-ha</code>), alongside Criterion hotpath benchmarks and a Helm chart
+        with StatefulSets, PodDisruptionBudgets, NetworkPolicies, and ServiceMonitors.
+      </p>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span>kvns.ipx.dev</span>
+    <span>MIT License &middot; <a href="{{ .Site.Params.repo }}">github.com/polera/kvns</a></span>
+  </footer>
+</div>
+{{ end }}

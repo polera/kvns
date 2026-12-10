@@ -1,0 +1,9 @@
+baseURL = "https://kvns.ipx.dev/"
+languageCode = "en-us"
+title = "kvns"
+disableKinds = ["taxonomy", "term", "RSS"]
+
+[params]
+  description = "A Redis-compatible, namespaced in-memory key-value store written in Rust."
+  repo = "https://github.com/polera/kvns"
+  version = "0.14.0"
